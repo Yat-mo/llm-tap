@@ -31,12 +31,13 @@ import os
 import json
 import asyncio
 import logging
+import tempfile
 import aiosqlite
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Iterable, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from secure_io import ensure_private_directory, ensure_private_file, open_private_text
+from secure_io import ensure_private_directory, ensure_private_file
 
 
 # ========== 调用保存事件钩子（供托盘等外部组件订阅） ==========
@@ -189,15 +190,41 @@ def _sanitize_request_path(raw_path: str) -> str:
 # ========== 文件写入（异步，使用线程池避免阻塞事件循环） ==========
 
 def _write_json_sync(path: str, obj: Any, indent: Optional[int] = 2) -> None:
-    with open_private_text(path) as f:
-        if indent is None:
-            json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
-        else:
-            json.dump(obj, f, ensure_ascii=False, indent=indent)
+    """Atomically replace a private JSON file after serialization succeeds."""
+    parent = ensure_private_directory(os.path.dirname(os.path.abspath(path)))
+    prefix = f".{os.path.basename(path)}."
+    fd, temp_path = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=parent, text=True)
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as capture_file:
+            fd = -1
+            if indent is None:
+                json.dump(obj, capture_file, ensure_ascii=False, separators=(",", ":"))
+            else:
+                json.dump(obj, capture_file, ensure_ascii=False, indent=indent)
+            capture_file.flush()
+            os.fsync(capture_file.fileno())
+        os.replace(temp_path, path)
+        ensure_private_file(path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
 
 
 async def _write_json_async(path: str, obj: Any, indent: Optional[int] = 2) -> None:
     await asyncio.to_thread(_write_json_sync, path, obj, indent)
+
+
+def _remove_file_if_exists(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 def _prepare_call_payload(
@@ -322,8 +349,10 @@ async def _save_raw_call_with_conn(
     **kwargs,
 ) -> tuple[str, Dict[str, Any]]:
     file_path, call_record, meta, tags_json = _prepare_call_payload(**kwargs)
-    await _write_json_async(file_path, call_record, indent=json_indent)
+    # Claim the call ID before touching its file. A duplicate ID must never
+    # overwrite the capture that belongs to the existing database row.
     await _insert_call_row(conn, meta, file_path, tags_json)
+    await _write_json_async(file_path, call_record, indent=json_indent)
     return file_path, meta
 
 
@@ -361,32 +390,39 @@ async def save_raw_call(
     async with aiosqlite.connect(db_path) as conn:
         ensure_private_file(db_path)
         await _configure_db_connection(conn)
-        file_path, meta = await _save_raw_call_with_conn(
-            conn,
-            json_indent=2,
-            call_id=call_id,
-            protocol=protocol,
-            request_path=request_path,
-            request_body=request_body,
-            request_headers=request_headers,
-            upstream_provider=upstream_provider,
-            upstream_model=upstream_model,
-            client_model_alias=client_model_alias,
-            started_at=started_at,
-            finished_at=finished_at,
-            duration_ms=duration_ms,
-            first_token_ms=first_token_ms,
-            upstream_status=upstream_status,
-            stop_reason=stop_reason,
-            upstream_error=upstream_error,
-            response_body=response_body,
-            is_stream=is_stream,
-            parent_call_id=parent_call_id,
-            session_id=session_id,
-            agent_id=agent_id,
-            tags=tags,
-        )
-        await conn.commit()
+        file_path = None
+        try:
+            file_path, meta = await _save_raw_call_with_conn(
+                conn,
+                json_indent=2,
+                call_id=call_id,
+                protocol=protocol,
+                request_path=request_path,
+                request_body=request_body,
+                request_headers=request_headers,
+                upstream_provider=upstream_provider,
+                upstream_model=upstream_model,
+                client_model_alias=client_model_alias,
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=duration_ms,
+                first_token_ms=first_token_ms,
+                upstream_status=upstream_status,
+                stop_reason=stop_reason,
+                upstream_error=upstream_error,
+                response_body=response_body,
+                is_stream=is_stream,
+                parent_call_id=parent_call_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                tags=tags,
+            )
+            await conn.commit()
+        except Exception:
+            await conn.rollback()
+            if file_path is not None:
+                await asyncio.to_thread(_remove_file_if_exists, file_path)
+            raise
         _notify_call_saved(meta)
         return file_path
 
@@ -402,15 +438,20 @@ class RawCallWriter:
         batch_size: int = 20,
         json_indent: Optional[int] = None,
     ):
+        if max_queue <= 0:
+            raise ValueError("max_queue must be greater than zero")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be greater than zero")
         self.db_path = db_path
         self.max_queue = max_queue
-        self.batch_size = max(1, batch_size)
+        self.batch_size = batch_size
         self.json_indent = json_indent
         self.queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue(maxsize=max_queue)
         self.task: Optional[asyncio.Task] = None
         self.conn: Optional[aiosqlite.Connection] = None
         self.closed = False
         self.dropped = 0
+        self.failed = 0
         self.logger = logging.getLogger("raw_storage")
 
     async def start(self) -> None:
@@ -426,7 +467,7 @@ class RawCallWriter:
         self.task = asyncio.create_task(self._run(), name="raw-call-writer")
 
     def enqueue(self, **kwargs) -> bool:
-        if self.closed or self.task is None:
+        if self.closed or self.task is None or self.task.done():
             return False
         try:
             self.queue.put_nowait(kwargs)
@@ -435,8 +476,62 @@ class RawCallWriter:
             self.dropped += 1
             return False
 
+    async def _persist_batch(self, batch: List[Dict[str, Any]]) -> None:
+        if self.conn is None:
+            raise RuntimeError("raw call writer has no database connection")
+
+        saved = []
+        await self.conn.execute("BEGIN")
+        for queued in batch:
+            await self.conn.execute("SAVEPOINT capture_item")
+            try:
+                file_path, meta = await _save_raw_call_with_conn(
+                    self.conn,
+                    json_indent=self.json_indent,
+                    **queued,
+                )
+            except Exception as exc:
+                await self.conn.execute("ROLLBACK TO capture_item")
+                await self.conn.execute("RELEASE capture_item")
+                self.failed += 1
+                self.logger.error(
+                    "failed to persist raw call %s: %s",
+                    queued.get("call_id", "unknown"),
+                    exc,
+                    exc_info=True,
+                )
+                continue
+            await self.conn.execute("RELEASE capture_item")
+            saved.append((file_path, meta))
+
+        if not saved:
+            await self.conn.rollback()
+            return
+        try:
+            await self.conn.commit()
+        except Exception as exc:
+            await self.conn.rollback()
+            self.failed += len(saved)
+            self.logger.error(
+                "failed to commit %d raw calls: %s", len(saved), exc, exc_info=True
+            )
+            for file_path, _ in saved:
+                try:
+                    await asyncio.to_thread(_remove_file_if_exists, file_path)
+                except OSError as cleanup_exc:
+                    self.logger.error(
+                        "failed to clean uncommitted capture %s: %s",
+                        file_path,
+                        cleanup_exc,
+                    )
+            return
+
+        for _, meta in saved:
+            _notify_call_saved(meta)
+
     async def _run(self) -> None:
-        assert self.conn is not None
+        if self.conn is None:
+            raise RuntimeError("raw call writer has no database connection")
         while True:
             item = await self.queue.get()
             batch = []
@@ -457,21 +552,12 @@ class RawCallWriter:
                         break
                     batch.append(next_item)
 
-                saved_meta = []
                 try:
-                    for queued in batch:
-                        _, meta = await _save_raw_call_with_conn(
-                            self.conn,
-                            json_indent=self.json_indent,
-                            **queued,
-                        )
-                        saved_meta.append(meta)
-                    await self.conn.commit()
-                    for meta in saved_meta:
-                        _notify_call_saved(meta)
+                    await self._persist_batch(batch)
                 except Exception as e:
                     await self.conn.rollback()
-                    self.logger.error(f"failed to persist raw call batch: {e}", exc_info=True)
+                    self.failed += len(batch)
+                    self.logger.error(f"raw call writer batch failed: {e}", exc_info=True)
                 if stop_after_batch:
                     return
             finally:

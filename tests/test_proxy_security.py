@@ -151,6 +151,16 @@ class BindPolicyTests(unittest.TestCase):
         }), bind="0.0.0.0")
         self.assertEqual(server.bind, "0.0.0.0")
 
+    def test_memory_and_queue_limits_must_be_positive(self):
+        for name in (
+            "capture_max_bytes",
+            "stream_capture_max_bytes",
+            "save_queue_max",
+            "save_batch_size",
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                ProxyServer(self._config_file({name: 0}))
+
 
 class ProxyTokenTests(unittest.TestCase):
     class Request:

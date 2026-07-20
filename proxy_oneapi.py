@@ -549,8 +549,13 @@ class ProxyServer:
         self.capture_max_bytes = int(self.config.get("capture_max_bytes", 64 * 1024 * 1024))
         self.stream_capture_max_bytes = int(self.config.get("stream_capture_max_bytes", self.capture_max_bytes))
         self.request_max_bytes = int(self.config.get("request_max_bytes", 8_000_000))
-        if self.request_max_bytes <= 0:
-            raise ValueError("request_max_bytes must be greater than zero")
+        for name, value in (
+            ("capture_max_bytes", self.capture_max_bytes),
+            ("stream_capture_max_bytes", self.stream_capture_max_bytes),
+            ("request_max_bytes", self.request_max_bytes),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} must be greater than zero")
         self.upstream_allowlist = list(self.config.get("upstream_allowlist") or [])
         if not _is_loopback_host(self.bind):
             if not _configured_proxy_tokens(self.config):
@@ -560,6 +565,12 @@ class ProxyServer:
         self.app = web.Application(client_max_size=self.request_max_bytes)
         self.save_queue_max = int(self.config.get("save_queue_max", 1000))
         self.save_batch_size = int(self.config.get("save_batch_size", 20))
+        for name, value in (
+            ("save_queue_max", self.save_queue_max),
+            ("save_batch_size", self.save_batch_size),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} must be greater than zero")
         self.json_indent = 2 if self.config.get("pretty_json", False) else None
         self.app.on_startup.append(self.init_async_resources)
 
