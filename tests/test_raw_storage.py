@@ -47,6 +47,55 @@ class AtomicCaptureTests(unittest.TestCase):
 
 
 class RawCallWriterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_health_snapshot_reports_state_and_loss_counters(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = os.path.join(temp_dir, "calls.db")
+            writer = RawCallWriter(db_path, max_queue=7, batch_size=3)
+            self.assertEqual(writer.health_snapshot(), {
+                "status": "stopped",
+                "queued": 0,
+                "queue_capacity": 7,
+                "batch_size": 3,
+                "dropped": 0,
+                "failed": 0,
+            })
+
+            await writer.start()
+            writer.dropped = 2
+            writer.failed = 1
+            snapshot = writer.health_snapshot()
+            self.assertEqual(snapshot["status"], "running")
+            self.assertEqual(snapshot["dropped"], 2)
+            self.assertEqual(snapshot["failed"], 1)
+            await writer.stop(drain=True)
+            self.assertEqual(writer.health_snapshot()["status"], "stopped")
+
+    async def test_initialization_creates_filter_and_sort_indexes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = os.path.join(temp_dir, "calls.db")
+            await init_calls_table(db_path)
+
+            conn = sqlite3.connect(db_path)
+            try:
+                index_names = {
+                    row[1] for row in conn.execute("PRAGMA index_list(calls)")
+                }
+                provider_columns = [
+                    row[2]
+                    for row in conn.execute("PRAGMA index_info(idx_calls_provider_started)")
+                ]
+            finally:
+                conn.close()
+
+            self.assertTrue({
+                "idx_calls_started_call",
+                "idx_calls_provider_started",
+                "idx_calls_model_started",
+                "idx_calls_status_started",
+                "idx_calls_protocol_started",
+            }.issubset(index_names))
+            self.assertEqual(provider_columns, ["upstream_provider", "started_at", "call_id"])
+
     async def test_one_bad_item_does_not_rollback_or_overwrite_good_captures(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = os.path.join(temp_dir, "calls.db")

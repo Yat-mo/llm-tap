@@ -324,8 +324,11 @@ llm-tap/
 ├── utils.py               # Async logging + database init
 ├── tray_app.py            # Menu-bar / system-tray app entry point
 ├── requirements-app.txt   # Dependencies for proxy + tray app
-└── .github/workflows/     # Release build (mac x86_64 / arm64, windows x86_64)
+├── requirements-dev.txt   # Lint, test, coverage, and security tooling
+└── .github/workflows/ci.yml # Automated checks on every push
 ```
+
+Automated checks run Ruff, the complete unit test suite on Python 3.10 and 3.12, a 65% project coverage floor, and a high-severity Bandit scan. The Stats page also reports capture-writer queue depth, dropped calls, and failed writes so persistence problems are visible without reading logs.
 
 ## Launch Parameters
 

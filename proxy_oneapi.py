@@ -1069,7 +1069,7 @@ class ProxyServer:
                            started_at, duration_ms, first_token_ms,
                            upstream_status, stop_reason, is_stream
                     FROM calls{where_clause}
-                    ORDER BY started_at DESC
+                    ORDER BY started_at DESC, call_id DESC
                     LIMIT ? OFFSET ?""",
                 params + [page_size, offset],
             )
@@ -1118,7 +1118,7 @@ class ProxyServer:
 
         async with aiosqlite.connect(self.db_path) as conn:
             cursor = await conn.execute(
-                f"SELECT call_id FROM calls{where_clause} ORDER BY started_at DESC",
+                f"SELECT call_id FROM calls{where_clause} ORDER BY started_at DESC, call_id DESC",
                 params,
             )
             call_ids = [row[0] for row in await cursor.fetchmany(MAX_SELECTED_CALLS + 1)]
@@ -1224,11 +1224,25 @@ class ProxyServer:
             """)
             overview = dict(await cursor.fetchone())
 
+        capture_writer = (
+            self.raw_writer.health_snapshot()
+            if self.raw_writer is not None
+            else {
+                "status": "stopped",
+                "queued": 0,
+                "queue_capacity": self.save_queue_max,
+                "batch_size": self.save_batch_size,
+                "dropped": 0,
+                "failed": 0,
+            }
+        )
+
         return web.json_response({
             "overview": overview,
             "by_host": by_host,
             "by_protocol": by_protocol,
             "by_model": by_model,
+            "capture_writer": capture_writer,
         })
 
     async def handle_api_export_inspect(self, request: web.Request) -> web.Response:
@@ -1647,6 +1661,13 @@ button:disabled { opacity: .5; cursor: not-allowed; transform: none; }
 .stat-card .value span { margin-left: 4px; color: var(--subtle) !important; font-size: 12px !important; font-weight: 600; }
 .stat-card .value.metric-success { color: var(--success) !important; }
 .metric-success { color: var(--success) !important; }
+.capture-health { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin: -8px 0 22px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--muted); font-size: 12px; }
+.capture-health strong { color: var(--ink); font-variant-numeric: tabular-nums; }
+.capture-health .health-status { display: inline-flex; align-items: center; gap: 7px; font-weight: 700; }
+.capture-health .health-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--subtle); }
+.capture-health .health-ok .health-dot { background: var(--success); }
+.capture-health .health-warn .health-dot { background: var(--warning); }
+.capture-health .health-error .health-dot { background: var(--danger); }
 .stats-layout { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(320px, .9fr); gap: 18px; align-items: start; }
 .stats-side { display: grid; gap: 18px; }
 .section-block { min-width: 0; }
@@ -2074,6 +2095,7 @@ button:disabled { opacity: .5; cursor: not-allowed; transform: none; }
       <button type="button" id="stats-refresh" class="icon-btn" onclick="loadStats()" data-i18n-title="refresh" title="刷新" aria-label="刷新">↻</button>
     </div>
     <div id="stats-overview" class="stats-grid"></div>
+    <div id="capture-health" class="capture-health"></div>
     <div class="stats-layout">
       <section class="section-block">
         <h2 class="section-heading" data-i18n="statsByHost">按 Host 统计</h2>
@@ -2222,6 +2244,8 @@ const i18n = {
     statsByHost: '按 Host 统计', statsByProtocol: '按协议统计', statsByModel: '按模型统计',
     colCount: '调用数', colAvgDuration: '平均耗时(ms)',
     totalCalls: '总调用数', successCalls: '成功调用', avgDuration: '平均耗时', avgFirstToken: '平均首Token',
+    captureWriter: '写入器', writerRunning: '运行中', writerStopped: '已停止', writerFailed: '异常',
+    queuedWrites: '待写入', droppedWrites: '队列丢弃', failedWrites: '写入失败',
     streamBadge: '流式',
     delete: '删除', deleteConfirm: '确定删除这条记录？', deleteBtn: '删除', deleted: '已删除',
     exportSettings: '导出设置', exportFormat: '数据格式',
@@ -2273,6 +2297,8 @@ const i18n = {
     statsByHost: 'By Host', statsByProtocol: 'By Protocol', statsByModel: 'By Model',
     colCount: 'Count', colAvgDuration: 'Avg Duration (ms)',
     totalCalls: 'Total Calls', successCalls: 'Success', avgDuration: 'Avg Duration', avgFirstToken: 'Avg First Token',
+    captureWriter: 'Writer', writerRunning: 'Running', writerStopped: 'Stopped', writerFailed: 'Failed',
+    queuedWrites: 'Queued', droppedWrites: 'Queue drops', failedWrites: 'Write failures',
     streamBadge: 'Stream',
     delete: 'Delete', deleteConfirm: 'Delete this record?', deleteBtn: 'Delete', deleted: 'Deleted',
     exportSettings: 'Export settings', exportFormat: 'Dataset format',
@@ -2636,6 +2662,15 @@ async function loadStats() {
       <div class="stat-card"><div class="label">${t('successCalls')}</div><div class="value metric-success">${esc(ov.success||0)}</div></div>
       <div class="stat-card"><div class="label">${t('avgDuration')}</div><div class="value">${esc(Math.round(ov.avg_duration||0))}<span>ms</span></div></div>
       <div class="stat-card"><div class="label">${t('avgFirstToken')}</div><div class="value">${esc(Math.round(ov.avg_first_token||0))}<span>ms</span></div></div>
+    `;
+    const writer = data.capture_writer || {};
+    const writerStatus = writer.status === 'running' ? 'writerRunning' : (writer.status === 'failed' ? 'writerFailed' : 'writerStopped');
+    const healthClass = writer.status === 'failed' ? 'health-error' : ((writer.dropped||0) > 0 || (writer.failed||0) > 0 ? 'health-warn' : 'health-ok');
+    document.getElementById('capture-health').innerHTML = `
+      <span class="health-status ${healthClass}"><span class="health-dot"></span>${t('captureWriter')}: ${t(writerStatus)}</span>
+      <span>${t('queuedWrites')}: <strong>${esc(writer.queued||0)} / ${esc(writer.queue_capacity||0)}</strong></span>
+      <span>${t('droppedWrites')}: <strong>${esc(writer.dropped||0)}</strong></span>
+      <span>${t('failedWrites')}: <strong>${esc(writer.failed||0)}</strong></span>
     `;
     document.getElementById('stats-host').innerHTML = (data.by_host||[]).map(r =>
       `<tr><td>${esc(r.host||'-')}</td><td>${esc(r.count)}</td><td class="metric-success">${esc(r.success||0)}</td><td>${esc(Math.round(r.avg_duration||0))}</td></tr>`

@@ -86,6 +86,11 @@ CALLS_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_calls_session ON calls(session_id);",
     "CREATE INDEX IF NOT EXISTS idx_calls_parent ON calls(parent_call_id);",
     "CREATE INDEX IF NOT EXISTS idx_calls_started ON calls(started_at);",
+    "CREATE INDEX IF NOT EXISTS idx_calls_started_call ON calls(started_at DESC, call_id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_calls_provider_started ON calls(upstream_provider, started_at DESC, call_id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_calls_model_started ON calls(upstream_model, started_at DESC, call_id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_calls_status_started ON calls(upstream_status, started_at DESC, call_id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_calls_protocol_started ON calls(protocol, started_at DESC, call_id DESC);",
 ]
 
 
@@ -475,6 +480,25 @@ class RawCallWriter:
         except asyncio.QueueFull:
             self.dropped += 1
             return False
+
+    def health_snapshot(self) -> Dict[str, Any]:
+        """Return non-sensitive writer state for operations monitoring."""
+        if self.task is None:
+            status = "stopped"
+        elif not self.task.done():
+            status = "running"
+        elif self.task.cancelled() or self.task.exception() is not None:
+            status = "failed"
+        else:
+            status = "stopped"
+        return {
+            "status": status,
+            "queued": self.queue.qsize(),
+            "queue_capacity": self.max_queue,
+            "batch_size": self.batch_size,
+            "dropped": self.dropped,
+            "failed": self.failed,
+        }
 
     async def _persist_batch(self, batch: List[Dict[str, Any]]) -> None:
         if self.conn is None:

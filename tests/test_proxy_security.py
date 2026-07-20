@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from aiohttp.test_utils import make_mocked_request
 
 from proxy_oneapi import (
     ProxyServer,
@@ -20,7 +21,12 @@ from proxy_oneapi import (
     load_config,
     _stream_event_has_output_token,
 )
-from raw_storage import _sanitize_headers, _sanitize_request_path, _write_json_sync
+from raw_storage import (
+    _sanitize_headers,
+    _sanitize_request_path,
+    _write_json_sync,
+    init_calls_table,
+)
 
 
 class UpstreamHostTests(unittest.TestCase):
@@ -354,6 +360,42 @@ class CaptureDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, os.path.realpath(self.capture_path))
         self.assertFalse(os.path.exists(self.capture_path))
         self.assertFalse(self._row_exists())
+
+
+class StatsHealthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stats_include_capture_writer_health(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = os.path.join(temp_dir, "config.json")
+            with open(config_path, "w", encoding="utf-8") as config_file:
+                json.dump({"ui_tokens": ["ui-secret"]}, config_file)
+            db_path = os.path.join(temp_dir, "calls.db")
+            await init_calls_table(db_path)
+
+            server = ProxyServer(config_path)
+            server.db_path = db_path
+            server.raw_writer = SimpleNamespace(
+                health_snapshot=lambda: {
+                    "status": "running",
+                    "queued": 4,
+                    "queue_capacity": 100,
+                    "batch_size": 20,
+                    "dropped": 2,
+                    "failed": 1,
+                }
+            )
+            request = make_mocked_request(
+                "GET",
+                "/api/stats",
+                headers={"Authorization": "Bearer ui-secret"},
+            )
+
+            response = await server.handle_api_stats(request)
+            payload = json.loads(response.text)
+
+            self.assertEqual(response.status, 200)
+            self.assertEqual(payload["capture_writer"]["queued"], 4)
+            self.assertEqual(payload["capture_writer"]["dropped"], 2)
+            self.assertEqual(payload["capture_writer"]["failed"], 1)
 
 
 class StreamTimingTests(unittest.TestCase):

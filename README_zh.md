@@ -328,8 +328,11 @@ llm-tap/
 ├── utils.py               # 异步日志 + 数据库初始化
 ├── tray_app.py            # 菜单栏 / 系统托盘应用入口
 ├── requirements-app.txt   # 代理 + 托盘应用依赖
-└── .github/workflows/     # 发布构建（mac x86_64 / arm64、windows x86_64）
+├── requirements-dev.txt   # Lint、测试、覆盖率与安全检查依赖
+└── .github/workflows/ci.yml # 每次推送自动检查
 ```
+
+自动检查会在 Python 3.10 与 3.12 上运行 Ruff、完整单元测试、65% 的项目覆盖率门槛，以及 Bandit 高风险扫描。统计页也会显示捕获写入器的队列深度、丢弃数量和写入失败数量，无需查看日志即可发现持久化异常。
 
 ## 启动参数
 
