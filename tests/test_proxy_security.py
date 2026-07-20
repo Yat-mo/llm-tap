@@ -1,13 +1,19 @@
 import json
 import os
+import sqlite3
 import socket
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from proxy_oneapi import (
     ProxyServer,
     SafeUpstreamResolver,
     _call_filter_clause,
+    _delete_call_record,
+    _managed_capture_path,
+    _pagination_params,
     normalize_upstream_host,
     upstream_host_allowed,
     verify_auth,
@@ -65,6 +71,18 @@ class CallFilterTests(unittest.TestCase):
                 "start_time": "2026-07-18T14:00:00",
                 "end_time": "2026-07-18T13:00:00",
             })
+
+    def test_pagination_is_positive_and_bounded(self):
+        self.assertEqual(_pagination_params({}), (1, 20, 0))
+        self.assertEqual(_pagination_params({"page": "2", "page_size": "50"}), (2, 50, 50))
+        for query in (
+            {"page": "0"},
+            {"page": "not-a-number"},
+            {"page_size": "0"},
+            {"page_size": "201"},
+        ):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                _pagination_params(query)
 
 
 class ResolverTests(unittest.IsolatedAsyncioTestCase):
@@ -225,6 +243,107 @@ class ProxyTokenTests(unittest.TestCase):
         self.assertEqual(result, "request-context")
         self.assertEqual(session.call[0], "POST")
         self.assertFalse(session.call[2]["allow_redirects"])
+
+
+class MethodForwardingTests(unittest.IsolatedAsyncioTestCase):
+    class Logger:
+        async def info(self, _message):
+            pass
+
+        async def error(self, _message):
+            pass
+
+    class Session:
+        class Context:
+            async def __aenter__(self):
+                return SimpleNamespace(status=200)
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        def __init__(self):
+            self.method = None
+
+        def request(self, method, _url, **_kwargs):
+            self.method = method
+            return self.Context()
+
+    async def test_non_get_method_is_forwarded_without_becoming_post(self):
+        server = ProxyServer("/path/that/does/not/exist")
+        server.session = self.Session()
+        server.async_logger = self.Logger()
+        expected = web_response = object()
+        server._handle_non_stream = AsyncMock(return_value=web_response)
+        request = SimpleNamespace(
+            path="/api.example.com/v1/resource",
+            method="PATCH",
+            headers={},
+            rel_url=SimpleNamespace(query_string=""),
+            can_read_body=True,
+            raw_path="/api.example.com/v1/resource",
+            transport=SimpleNamespace(is_closing=lambda: False),
+            read=AsyncMock(return_value=b'{"model":"test"}'),
+        )
+
+        result = await server.handle_proxy(request)
+
+        self.assertIs(result, expected)
+        self.assertEqual(server.session.method, "PATCH")
+
+
+class CaptureDeletionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.db_path = os.path.join(self.temp_dir.name, "calls.db")
+        self.capture_dir = os.path.join(self.temp_dir.name, "data", "calls")
+        os.makedirs(self.capture_dir)
+        self.capture_path = os.path.join(self.capture_dir, "call-test.json")
+        with open(self.capture_path, "w", encoding="utf-8") as capture:
+            json.dump({"ok": True}, capture)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("CREATE TABLE calls (call_id TEXT PRIMARY KEY, raw_path TEXT)")
+            conn.execute(
+                "INSERT INTO calls VALUES (?, ?)",
+                ("call-test", os.path.relpath(self.capture_path, self.temp_dir.name)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _row_exists(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) FROM calls WHERE call_id = 'call-test'"
+            ).fetchone()[0] == 1
+        finally:
+            conn.close()
+
+    def test_capture_path_cannot_escape_managed_data_directory(self):
+        self.assertEqual(
+            _managed_capture_path(
+                self.db_path,
+                os.path.relpath(self.capture_path, self.temp_dir.name),
+            ),
+            os.path.realpath(self.capture_path),
+        )
+        self.assertIsNone(_managed_capture_path(self.db_path, "../outside.json"))
+
+    async def test_file_delete_failure_keeps_database_row_for_retry(self):
+        with patch("proxy_oneapi._remove_capture_file", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                await _delete_call_record(self.db_path, "call-test")
+
+        self.assertTrue(self._row_exists())
+
+    async def test_successful_delete_removes_file_and_database_row(self):
+        result = await _delete_call_record(self.db_path, "call-test")
+
+        self.assertEqual(result, os.path.realpath(self.capture_path))
+        self.assertFalse(os.path.exists(self.capture_path))
+        self.assertFalse(self._row_exists())
 
 
 class StreamTimingTests(unittest.TestCase):

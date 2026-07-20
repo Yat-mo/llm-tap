@@ -378,6 +378,72 @@ def _call_filter_clause(query) -> tuple[list[str], list[Any]]:
     return where, params
 
 
+def _pagination_params(query) -> tuple[int, int, int]:
+    """Parse bounded pagination parameters and return page, size, and offset."""
+    try:
+        page = int(query.get("page", 1))
+        page_size = int(query.get("page_size", 20))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("page and page_size must be integers") from exc
+    if not 1 <= page <= 1_000_000:
+        raise ValueError("page must be between 1 and 1000000")
+    if not 1 <= page_size <= 200:
+        raise ValueError("page_size must be between 1 and 200")
+    return page, page_size, (page - 1) * page_size
+
+
+def _managed_capture_path(db_path: str, raw_path: str) -> Optional[str]:
+    """Resolve a capture path only when it is inside the managed call directory."""
+    if not raw_path:
+        return None
+    db_dir = os.path.dirname(os.path.abspath(db_path))
+    capture_root = os.path.realpath(os.path.join(db_dir, "data", "calls"))
+    candidate = raw_path if os.path.isabs(raw_path) else os.path.join(db_dir, raw_path)
+    candidate = os.path.realpath(candidate)
+    try:
+        if candidate == capture_root or os.path.commonpath((capture_root, candidate)) != capture_root:
+            return None
+    except ValueError:
+        return None
+    return candidate
+
+
+def _read_capture_json(path: str) -> Any:
+    try:
+        with open(path, "r", encoding="utf-8") as capture_file:
+            return json.load(capture_file)
+    except FileNotFoundError:
+        return None
+
+
+def _remove_capture_file(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+async def _delete_call_record(db_path: str, call_id: str) -> Optional[str]:
+    """Remove a managed capture before deleting its row so failures are retryable."""
+    async with aiosqlite.connect(db_path) as conn:
+        cursor = await conn.execute("SELECT raw_path FROM calls WHERE call_id = ?", (call_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+
+        managed_path = ""
+        if row[0]:
+            resolved_path = _managed_capture_path(db_path, row[0])
+            if resolved_path is None:
+                raise ValueError("capture path is outside the managed data directory")
+            await asyncio.to_thread(_remove_capture_file, resolved_path)
+            managed_path = resolved_path
+
+        await conn.execute("DELETE FROM calls WHERE call_id = ?", (call_id,))
+        await conn.commit()
+    return managed_path
+
+
 class SafeUpstreamResolver(aiohttp.abc.AbstractResolver):
     """Block DNS names that unexpectedly resolve to non-public addresses."""
 
@@ -593,19 +659,19 @@ class ProxyServer:
                 return web.Response(status=503, text=json.dumps({"error": "proxy session is not ready"}))
             timeout = aiohttp.ClientTimeout(total=300, connect=30, sock_connect=30, sock_read=600)
 
-            # GET 请求（如 /v1/models 模型列表）：纯透传，不保存
-            if method == "GET":
+            # Read-only requests (such as /v1/models) are relayed without capture.
+            if method in {"GET", "HEAD", "OPTIONS"}:
                 async with self._upstream_request(
                     session,
-                    "GET",
+                    method,
                     upstream_url,
                     headers=upstream_headers,
                     timeout=timeout,
                 ) as resp:
-                    await self.async_logger.info(f"   GET response: {resp.status}")
+                    await self.async_logger.info(f"   {method} response: {resp.status}")
                     return await self._relay_response(request, resp)
 
-            # POST 请求（对话/补全/嵌入等）
+            # Body-carrying requests (POST/PATCH/PUT/DELETE) are captured.
             request_body = await request.read()
             if len(request_body) > self.request_max_bytes:
                 return web.Response(status=413, text=json.dumps({"error": "请求体过大"}))
@@ -629,7 +695,7 @@ class ProxyServer:
 
             async with self._upstream_request(
                 session,
-                "POST",
+                method,
                 upstream_url,
                 headers=upstream_headers,
                 data=request_body,
@@ -971,10 +1037,8 @@ class ProxyServer:
         """调用列表 API：支持分页、筛选"""
         if not verify_ui_auth(request, self.config):
             return _ui_unauthorized_json()
-        page = int(request.query.get("page", 1))
-        page_size = int(request.query.get("page_size", 20))
-        offset = (page - 1) * page_size
         try:
+            page, page_size, offset = _pagination_params(request.query)
             where, params = _call_filter_clause(request.query)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
@@ -1067,13 +1131,19 @@ class ProxyServer:
         if not row:
             return web.json_response({"error": "not found"}, status=404)
 
-        # 读取 JSON 文件
+        # Resolve and read capture files away from the event loop.
         raw_path = row["raw_path"]
         call_data = None
-        if raw_path and os.path.exists(raw_path):
+        if raw_path:
+            managed_path = _managed_capture_path(self.db_path, raw_path)
+            if managed_path is None:
+                call_data = {"error": "capture path is outside the managed data directory"}
+                return web.json_response({
+                    "meta": dict(row),
+                    "call": call_data,
+                })
             try:
-                with open(raw_path, "r", encoding="utf-8") as f:
-                    call_data = json.load(f)
+                call_data = await asyncio.to_thread(_read_capture_json, managed_path)
             except Exception as e:
                 call_data = {"error": f"读取文件失败: {e}"}
 
@@ -1088,23 +1158,17 @@ class ProxyServer:
             return _ui_unauthorized_json()
         call_id = request.match_info["call_id"]
 
-        async with aiosqlite.connect(self.db_path) as conn:
-            conn.row_factory = aiosqlite.Row
-            cursor = await conn.execute("SELECT raw_path FROM calls WHERE call_id = ?", (call_id,))
-            row = await cursor.fetchone()
-            if not row:
-                return web.json_response({"error": "not found"}, status=404)
+        try:
+            deleted_path = await _delete_call_record(self.db_path, call_id)
+        except ValueError as exc:
+            await self.async_logger.warning(f"Refused to delete capture for {call_id}: {exc}")
+            return web.json_response({"error": str(exc)}, status=409)
+        except OSError as exc:
+            await self.async_logger.error(f"Failed to remove capture for {call_id}: {exc}")
+            return web.json_response({"error": "failed to delete capture file"}, status=500)
 
-            raw_path = row["raw_path"]
-            await conn.execute("DELETE FROM calls WHERE call_id = ?", (call_id,))
-            await conn.commit()
-
-        # 删除 JSON 文件（文件不存在不算错）
-        if raw_path and os.path.exists(raw_path):
-            try:
-                os.remove(raw_path)
-            except OSError as e:
-                await self.async_logger.warning(f"Failed to remove {raw_path}: {e}")
+        if deleted_path is None:
+            return web.json_response({"error": "not found"}, status=404)
 
         await self.async_logger.info(f"Call deleted: {call_id}")
         return web.json_response({"deleted": call_id})
