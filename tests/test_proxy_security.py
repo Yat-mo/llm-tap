@@ -1,11 +1,14 @@
+import asyncio
 import json
 import os
 import sqlite3
 import socket
 import tempfile
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
 from aiohttp.test_utils import make_mocked_request
 
 from proxy_oneapi import (
@@ -15,6 +18,7 @@ from proxy_oneapi import (
     _delete_call_record,
     _managed_capture_path,
     _pagination_params,
+    _run_retention_cleanup,
     normalize_upstream_host,
     upstream_host_allowed,
     verify_auth,
@@ -166,6 +170,19 @@ class BindPolicyTests(unittest.TestCase):
         ):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                 ProxyServer(self._config_file({name: 0}))
+
+    def test_retention_limits_are_disabled_by_zero_and_reject_negative_values(self):
+        server = ProxyServer(self._config_file({
+            "retention_days": 0,
+            "retention_max_calls": 0,
+            "retention_max_bytes": 0,
+        }))
+        self.assertFalse(server.retention_enabled)
+        for name in ("retention_days", "retention_max_calls", "retention_max_bytes"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                ProxyServer(self._config_file({name: -1}))
+        with self.assertRaisesRegex(ValueError, "retention_check_interval_seconds"):
+            ProxyServer(self._config_file({"retention_check_interval_seconds": 0}))
 
 
 class ProxyTokenTests(unittest.TestCase):
@@ -362,6 +379,83 @@ class CaptureDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self._row_exists())
 
 
+class RetentionTests(unittest.IsolatedAsyncioTestCase):
+    def _add_capture(self, db_path, call_id, started_at, size=10, raw_path=None):
+        if raw_path is None:
+            capture_dir = os.path.join(os.path.dirname(db_path), "data", "calls")
+            os.makedirs(capture_dir, exist_ok=True)
+            raw_path = os.path.join(capture_dir, f"{call_id}.json")
+            with open(raw_path, "wb") as capture:
+                capture.write(b"x" * size)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO calls (call_id, protocol, started_at, raw_path) VALUES (?, ?, ?, ?)",
+                (call_id, "openai-chat", started_at, raw_path),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return raw_path
+
+    def _call_ids(self, db_path):
+        conn = sqlite3.connect(db_path)
+        try:
+            return {row[0] for row in conn.execute("SELECT call_id FROM calls")}
+        finally:
+            conn.close()
+
+    async def test_retention_combines_age_count_and_byte_limits(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = os.path.join(temp_dir, "calls.db")
+            await init_calls_table(db_path)
+            paths = {
+                "old": self._add_capture(db_path, "old", "2026-05-01T00:00:00"),
+                "a": self._add_capture(db_path, "a", "2026-07-17T00:00:00"),
+                "b": self._add_capture(db_path, "b", "2026-07-18T00:00:00"),
+                "c": self._add_capture(db_path, "c", "2026-07-19T00:00:00"),
+            }
+
+            result = await _run_retention_cleanup(
+                db_path,
+                retention_days=30,
+                retention_max_calls=2,
+                retention_max_bytes=15,
+                now=datetime(2026, 7, 20, 0, 0, 0),
+            )
+
+            self.assertEqual(self._call_ids(db_path), {"c"})
+            self.assertEqual(result["deleted"], 3)
+            self.assertEqual(result["failed"], 0)
+            self.assertEqual(result["bytes_before"], 40)
+            self.assertEqual(result["bytes_after"], 10)
+            self.assertTrue(os.path.exists(paths["c"]))
+
+    async def test_retention_refuses_unmanaged_paths_without_deleting_row(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = os.path.join(temp_dir, "calls.db")
+            await init_calls_table(db_path)
+            outside_path = os.path.join(temp_dir, "outside.json")
+            with open(outside_path, "w", encoding="utf-8") as capture:
+                capture.write("keep")
+            self._add_capture(
+                db_path,
+                "unsafe",
+                "2026-01-01T00:00:00",
+                raw_path=outside_path,
+            )
+
+            result = await _run_retention_cleanup(
+                db_path,
+                retention_days=1,
+                now=datetime(2026, 7, 20, 0, 0, 0),
+            )
+
+            self.assertEqual(self._call_ids(db_path), {"unsafe"})
+            self.assertEqual(result["failed"], 1)
+            self.assertTrue(os.path.exists(outside_path))
+
+
 class StatsHealthTests(unittest.IsolatedAsyncioTestCase):
     async def test_stats_include_capture_writer_health(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -396,6 +490,109 @@ class StatsHealthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["capture_writer"]["queued"], 4)
             self.assertEqual(payload["capture_writer"]["dropped"], 2)
             self.assertEqual(payload["capture_writer"]["failed"], 1)
+            self.assertFalse(payload["retention"]["enabled"])
+
+
+class StreamDisconnectTests(unittest.IsolatedAsyncioTestCase):
+    class Logger:
+        async def info(self, _message):
+            pass
+
+        async def warning(self, _message):
+            pass
+
+        async def error(self, _message):
+            pass
+
+    class Content:
+        def __init__(self, chunks):
+            self.chunks = chunks
+            self.consumed = 0
+
+        def __aiter__(self):
+            return self._iterate()
+
+        def iter_chunked(self, _size):
+            return self._iterate()
+
+        async def _iterate(self):
+            for chunk in self.chunks:
+                self.consumed += 1
+                yield chunk
+
+    class DownstreamResponse:
+        def __init__(self, status, headers):
+            self.status = status
+            self.headers = headers
+            self.prepared = False
+
+        async def prepare(self, _request):
+            self.prepared = True
+
+        async def write(self, _chunk):
+            raise ConnectionResetError("client disconnected")
+
+        async def write_eof(self):
+            pass
+
+    def _server_and_request(self):
+        server = ProxyServer("/path/that/does/not/exist")
+        server.async_logger = self.Logger()
+        server._queue_raw_save = AsyncMock()
+        request = SimpleNamespace(
+            transport=SimpleNamespace(is_closing=lambda: False),
+            raw_path="/api.example.com/v1/chat/completions",
+            headers={},
+        )
+        return server, request
+
+    async def test_stream_disconnect_stops_upstream_consumption_and_marks_capture(self):
+        server, request = self._server_and_request()
+        content = self.Content([
+            b'data: {"choices":[{"delta":{"content":"one"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"two"}}]}\n',
+        ])
+        upstream = SimpleNamespace(content=content, headers={})
+
+        with patch("proxy_oneapi.web.StreamResponse", self.DownstreamResponse):
+            await server._handle_stream(
+                request,
+                upstream,
+                "openai-chat",
+                "call-stream",
+                "api.example.com",
+                "test",
+                b"{}",
+                datetime.now(),
+                asyncio.get_running_loop().time(),
+                {},
+            )
+
+        self.assertEqual(content.consumed, 1)
+        saved = server._queue_raw_save.await_args.kwargs["response_body"]
+        self.assertTrue(saved["_llm_tap_truncated"])
+
+    async def test_non_stream_disconnect_stops_consumption_and_marks_capture(self):
+        server, request = self._server_and_request()
+        content = self.Content([b'{"first":', b'"second"}'])
+        upstream = SimpleNamespace(content=content, headers={})
+
+        with patch("proxy_oneapi.web.StreamResponse", self.DownstreamResponse):
+            await server._handle_non_stream(
+                upstream,
+                "openai-chat",
+                "call-non-stream",
+                "api.example.com",
+                "test",
+                b"{}",
+                request,
+                datetime.now(),
+                {},
+            )
+
+        self.assertEqual(content.consumed, 1)
+        saved = server._queue_raw_save.await_args.kwargs["response_body"]
+        self.assertTrue(saved["_truncated"])
 
 
 class StreamTimingTests(unittest.TestCase):

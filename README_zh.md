@@ -405,11 +405,17 @@ Canonical、ShareGPT、tool SFT 和 OpenAI 格式都支持“限制每条记录�
   "capture_max_bytes": 67108864,
   "stream_capture_max_bytes": 67108864,
   "request_max_bytes": 8000000,
+  "retention_days": 0,
+  "retention_max_calls": 0,
+  "retention_max_bytes": 0,
+  "retention_check_interval_seconds": 3600,
   "pretty_json": false
 }
 ```
 
 远程代理请求必须额外发送 `X-LLM-Tap-Token: proxy-secret`；该请求头不会转发给上游，因此原有的 `Authorization` 或 `x-api-key` 仍用于真实服务商认证。然后访问一次 `http://host:12345/?token=change-me` 写入浏览器 cookie。Web API 客户端也可以发送 `Authorization: Bearer change-me`。
+
+数据保留策略默认关闭：上面的三个限制值为 `0` 时表示不设上限。可以配置一个或多个正数，分别删除超过本地日历天数的捕获、只保留最新指定数量的调用，或限制数据库关联捕获文件的总字节数。启用后会在启动时执行一次，之后按 `retention_check_interval_seconds` 周期执行；任一已启用限制被超过时都会清理对应捕获。清理仅允许删除受管的 `data/calls/` 路径，删除失败时会保留数据库记录以便重试。
 
 ### 调用详情
 

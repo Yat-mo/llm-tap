@@ -32,7 +32,7 @@ import aiohttp
 import aiosqlite
 from aiohttp import web
 from aiohttp.resolver import DefaultResolver
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 from utils import init_async_logger, get_async_logger, init_db_path, ensure_ssl_cert_file
 from raw_storage import RawCallWriter, init_calls_table, extract_agent_metadata
@@ -444,6 +444,98 @@ async def _delete_call_record(db_path: str, call_id: str) -> Optional[str]:
     return managed_path
 
 
+def _capture_file_sizes(db_path: str, rows: list[tuple[str, str]]) -> dict[str, int]:
+    sizes = {}
+    for call_id, raw_path in rows:
+        managed_path = _managed_capture_path(db_path, raw_path)
+        if managed_path is None:
+            sizes[call_id] = 0
+            continue
+        try:
+            sizes[call_id] = os.path.getsize(managed_path)
+        except OSError:
+            sizes[call_id] = 0
+    return sizes
+
+
+async def _run_retention_cleanup(
+    db_path: str,
+    *,
+    retention_days: int = 0,
+    retention_max_calls: int = 0,
+    retention_max_bytes: int = 0,
+    now: Optional[datetime] = None,
+) -> dict[str, int]:
+    """Delete oldest managed captures that exceed explicitly enabled limits."""
+    if retention_days <= 0 and retention_max_calls <= 0 and retention_max_bytes <= 0:
+        return {
+            "examined": 0,
+            "deleted": 0,
+            "failed": 0,
+            "bytes_before": 0,
+            "bytes_after": 0,
+        }
+
+    async with aiosqlite.connect(db_path) as conn:
+        cursor = await conn.execute(
+            """SELECT call_id, raw_path, started_at
+               FROM calls
+               ORDER BY started_at DESC, call_id DESC"""
+        )
+        records = [tuple(row) for row in await cursor.fetchall()]
+
+    file_sizes = await asyncio.to_thread(
+        _capture_file_sizes,
+        db_path,
+        [(record[0], record[1]) for record in records if record[1]],
+    )
+    bytes_before = sum(file_sizes.values())
+    candidates: set[str] = set()
+
+    if retention_days > 0:
+        cutoff = (now or datetime.now()) - timedelta(days=retention_days)
+        cutoff_iso = cutoff.isoformat()
+        candidates.update(
+            record[0]
+            for record in records
+            if record[2] and record[2] < cutoff_iso
+        )
+
+    if retention_max_calls > 0:
+        candidates.update(record[0] for record in records[retention_max_calls:])
+
+    remaining_bytes = bytes_before - sum(file_sizes.get(call_id, 0) for call_id in candidates)
+    if retention_max_bytes > 0 and remaining_bytes > retention_max_bytes:
+        for call_id, _raw_path, _started_at in reversed(records):
+            if call_id in candidates:
+                continue
+            candidates.add(call_id)
+            remaining_bytes -= file_sizes.get(call_id, 0)
+            if remaining_bytes <= retention_max_bytes:
+                break
+
+    deleted = 0
+    failed = 0
+    deleted_bytes = 0
+    for call_id in candidates:
+        try:
+            deleted_path = await _delete_call_record(db_path, call_id)
+        except (OSError, ValueError, aiosqlite.Error):
+            failed += 1
+            continue
+        if deleted_path is not None:
+            deleted += 1
+            deleted_bytes += file_sizes.get(call_id, 0)
+
+    return {
+        "examined": len(records),
+        "deleted": deleted,
+        "failed": failed,
+        "bytes_before": bytes_before,
+        "bytes_after": max(0, bytes_before - deleted_bytes),
+    }
+
+
 class SafeUpstreamResolver(aiohttp.abc.AbstractResolver):
     """Block DNS names that unexpectedly resolve to non-public addresses."""
 
@@ -544,6 +636,7 @@ class ProxyServer:
         self.runner: Optional[web.AppRunner] = None
         self.session: Optional[aiohttp.ClientSession] = None
         self.raw_writer: Optional[RawCallWriter] = None
+        self.retention_task: Optional[asyncio.Task] = None
         self.export_lock = asyncio.Lock()
         self.db_path = "calls.db"
         self.capture_max_bytes = int(self.config.get("capture_max_bytes", 64 * 1024 * 1024))
@@ -571,6 +664,35 @@ class ProxyServer:
         ):
             if value <= 0:
                 raise ValueError(f"{name} must be greater than zero")
+        self.retention_days = int(self.config.get("retention_days", 0))
+        self.retention_max_calls = int(self.config.get("retention_max_calls", 0))
+        self.retention_max_bytes = int(self.config.get("retention_max_bytes", 0))
+        self.retention_check_interval = float(
+            self.config.get("retention_check_interval_seconds", 3600)
+        )
+        for name, value in (
+            ("retention_days", self.retention_days),
+            ("retention_max_calls", self.retention_max_calls),
+            ("retention_max_bytes", self.retention_max_bytes),
+        ):
+            if value < 0:
+                raise ValueError(f"{name} must not be negative")
+        if self.retention_check_interval <= 0:
+            raise ValueError("retention_check_interval_seconds must be greater than zero")
+        self.retention_enabled = any((
+            self.retention_days,
+            self.retention_max_calls,
+            self.retention_max_bytes,
+        ))
+        self.retention_status: dict[str, Any] = {
+            "enabled": self.retention_enabled,
+            "last_run": None,
+            "examined": 0,
+            "deleted": 0,
+            "failed": 0,
+            "bytes_before": 0,
+            "bytes_after": 0,
+        }
         self.json_indent = 2 if self.config.get("pretty_json", False) else None
         self.app.on_startup.append(self.init_async_resources)
 
@@ -603,6 +725,11 @@ class ProxyServer:
             enable_cleanup_closed=True,
         )
         self.session = aiohttp.ClientSession(connector=connector)
+        if self.retention_enabled:
+            self.retention_task = asyncio.create_task(
+                self._retention_loop(),
+                name="capture-retention",
+            )
 
     async def start(self):
         self.runner = web.AppRunner(self.app)
@@ -617,6 +744,13 @@ class ProxyServer:
 
     async def stop(self):
         """Cleanly stop the AppRunner so the listening socket is released."""
+        if self.retention_task is not None:
+            self.retention_task.cancel()
+            try:
+                await self.retention_task
+            except asyncio.CancelledError:
+                pass
+            self.retention_task = None
         if self.session is not None:
             await self.session.close()
             self.session = None
@@ -627,6 +761,38 @@ class ProxyServer:
             await self.runner.cleanup()
             self.runner = None
             await self.async_logger.info(f"Transparent proxy stopped on port {self.port}")
+
+    async def _retention_loop(self) -> None:
+        while True:
+            try:
+                result = await _run_retention_cleanup(
+                    self.db_path,
+                    retention_days=self.retention_days,
+                    retention_max_calls=self.retention_max_calls,
+                    retention_max_bytes=self.retention_max_bytes,
+                )
+                self.retention_status = {
+                    "enabled": True,
+                    "last_run": datetime.now().isoformat(),
+                    **result,
+                }
+                if result["deleted"] or result["failed"]:
+                    await self.async_logger.info(
+                        "Retention cleanup: "
+                        f"deleted={result['deleted']}, failed={result['failed']}, "
+                        f"bytes={result['bytes_before']}->{result['bytes_after']}"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.retention_status = {
+                    **self.retention_status,
+                    "enabled": True,
+                    "last_run": datetime.now().isoformat(),
+                    "error": str(exc),
+                }
+                await self.async_logger.error(f"Retention cleanup failed: {exc}")
+            await asyncio.sleep(self.retention_check_interval)
 
     # ========== 核心路由：catch-all 透明转发 ==========
 
@@ -883,6 +1049,10 @@ class ProxyServer:
                         break
                     if '"type":"message_stop"' in line_str or '"type": "message_stop"' in line_str:
                         break
+                except (ConnectionResetError, BrokenPipeError, aiohttp.ClientConnectionError) as e:
+                    stream_capture_truncated = True
+                    await self.async_logger.warning(f"Client disconnected during stream: {e}")
+                    break
                 except Exception as e:
                     await self.async_logger.error(f"Stream processing error: {e}")
                     continue
@@ -958,7 +1128,12 @@ class ProxyServer:
                 if orig_request.transport is None or orig_request.transport.is_closing():
                     truncated = True
                     break
-                await response.write(chunk)
+                try:
+                    await response.write(chunk)
+                except (ConnectionResetError, BrokenPipeError, aiohttp.ClientConnectionError) as e:
+                    truncated = True
+                    await self.async_logger.warning(f"Client disconnected during response: {e}")
+                    break
 
                 if captured < self.capture_max_bytes:
                     remaining = self.capture_max_bytes - captured
@@ -1243,6 +1418,7 @@ class ProxyServer:
             "by_protocol": by_protocol,
             "by_model": by_model,
             "capture_writer": capture_writer,
+            "retention": self.retention_status,
         })
 
     async def handle_api_export_inspect(self, request: web.Request) -> web.Response:
@@ -2246,6 +2422,7 @@ const i18n = {
     totalCalls: '总调用数', successCalls: '成功调用', avgDuration: '平均耗时', avgFirstToken: '平均首Token',
     captureWriter: '写入器', writerRunning: '运行中', writerStopped: '已停止', writerFailed: '异常',
     queuedWrites: '待写入', droppedWrites: '队列丢弃', failedWrites: '写入失败',
+    retentionPolicy: '保留策略', retentionActive: '已启用', retentionOff: '未启用', retentionDeleted: '最近清理',
     streamBadge: '流式',
     delete: '删除', deleteConfirm: '确定删除这条记录？', deleteBtn: '删除', deleted: '已删除',
     exportSettings: '导出设置', exportFormat: '数据格式',
@@ -2299,6 +2476,7 @@ const i18n = {
     totalCalls: 'Total Calls', successCalls: 'Success', avgDuration: 'Avg Duration', avgFirstToken: 'Avg First Token',
     captureWriter: 'Writer', writerRunning: 'Running', writerStopped: 'Stopped', writerFailed: 'Failed',
     queuedWrites: 'Queued', droppedWrites: 'Queue drops', failedWrites: 'Write failures',
+    retentionPolicy: 'Retention', retentionActive: 'Enabled', retentionOff: 'Disabled', retentionDeleted: 'Last deleted',
     streamBadge: 'Stream',
     delete: 'Delete', deleteConfirm: 'Delete this record?', deleteBtn: 'Delete', deleted: 'Deleted',
     exportSettings: 'Export settings', exportFormat: 'Dataset format',
@@ -2664,6 +2842,7 @@ async function loadStats() {
       <div class="stat-card"><div class="label">${t('avgFirstToken')}</div><div class="value">${esc(Math.round(ov.avg_first_token||0))}<span>ms</span></div></div>
     `;
     const writer = data.capture_writer || {};
+    const retention = data.retention || {};
     const writerStatus = writer.status === 'running' ? 'writerRunning' : (writer.status === 'failed' ? 'writerFailed' : 'writerStopped');
     const healthClass = writer.status === 'failed' ? 'health-error' : ((writer.dropped||0) > 0 || (writer.failed||0) > 0 ? 'health-warn' : 'health-ok');
     document.getElementById('capture-health').innerHTML = `
@@ -2671,6 +2850,7 @@ async function loadStats() {
       <span>${t('queuedWrites')}: <strong>${esc(writer.queued||0)} / ${esc(writer.queue_capacity||0)}</strong></span>
       <span>${t('droppedWrites')}: <strong>${esc(writer.dropped||0)}</strong></span>
       <span>${t('failedWrites')}: <strong>${esc(writer.failed||0)}</strong></span>
+      <span>${t('retentionPolicy')}: <strong>${t(retention.enabled ? 'retentionActive' : 'retentionOff')}</strong>${retention.enabled ? ` · ${t('retentionDeleted')}: <strong>${esc(retention.deleted||0)}</strong>` : ''}</span>
     `;
     document.getElementById('stats-host').innerHTML = (data.by_host||[]).map(r =>
       `<tr><td>${esc(r.host||'-')}</td><td>${esc(r.count)}</td><td class="metric-success">${esc(r.success||0)}</td><td>${esc(Math.round(r.avg_duration||0))}</td></tr>`

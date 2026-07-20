@@ -401,11 +401,17 @@ To accept LAN or other non-loopback connections, both a dedicated proxy token an
   "capture_max_bytes": 67108864,
   "stream_capture_max_bytes": 67108864,
   "request_max_bytes": 8000000,
+  "retention_days": 0,
+  "retention_max_calls": 0,
+  "retention_max_bytes": 0,
+  "retention_check_interval_seconds": 3600,
   "pretty_json": false
 }
 ```
 
 Remote proxy requests must additionally send `X-LLM-Tap-Token: proxy-secret`. This header is never forwarded upstream, leaving `Authorization` or `x-api-key` available for the real provider credential. Then open `http://host:12345/?token=change-me` once to set the browser cookie. Web API clients can also send `Authorization: Bearer change-me`.
+
+Retention is disabled by default: the three retention limits above use `0` to mean unlimited. Set one or more positive values to delete captures older than a number of days, keep only the newest number of calls, or cap the total bytes of database-linked capture files. Enabled policies run at startup and then at `retention_check_interval_seconds`; a capture is removed when it exceeds any enabled limit. Cleanup only removes paths inside the managed `data/calls/` directory, and deletion failures leave the database row available for retry.
 
 ### Call Detail
 

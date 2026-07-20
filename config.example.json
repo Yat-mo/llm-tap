@@ -2,5 +2,9 @@
   "bind": "127.0.0.1",
   "proxy_tokens": [],
   "upstream_allowlist": [],
-  "ui_tokens": []
+  "ui_tokens": [],
+  "retention_days": 0,
+  "retention_max_calls": 0,
+  "retention_max_bytes": 0,
+  "retention_check_interval_seconds": 3600
 }
