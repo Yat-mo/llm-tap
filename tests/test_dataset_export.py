@@ -9,6 +9,7 @@ from export_harness_dataset import (
     estimate_openai_messages_units,
     openai_from_episode,
     openai_windowed_from_episode,
+    training_sample_fingerprint,
 )
 
 
@@ -192,7 +193,7 @@ class OpenAIExportTests(unittest.TestCase):
         self.assertTrue(episode["quality"]["skip"])
         self.assertEqual(episode["quality"]["skip_reason"], "provider_error")
 
-    def test_windowed_samples_end_at_assistant_targets_within_budget(self):
+    def test_windowed_sample_targets_only_the_latest_assistant_for_legacy_episodes(self):
         episode = {
             "id": "episode-2",
             "messages": [
@@ -209,12 +210,61 @@ class OpenAIExportTests(unittest.TestCase):
             max_seq_len=64,
             chars_per_token=4.0,
         )
-        self.assertEqual(len(windows), 2)
+        self.assertEqual(len(windows), 1)
         self.assertFalse(skipped)
-        for window in windows:
-            messages = window["messages"]
-            self.assertEqual(messages[-1]["role"], "assistant")
-            self.assertLessEqual(estimate_openai_messages_units(messages, 4.0), 64)
+        messages = windows[0]["messages"]
+        self.assertEqual(messages[-1], {"role": "assistant", "content": "Two"})
+        self.assertLessEqual(estimate_openai_messages_units(messages, 4.0), 64)
+
+    def test_windowed_sample_targets_the_captured_response_not_request_history(self):
+        episode = convert_openai_chat(
+            {
+                "call_id": "current-response",
+                "protocol": "openai-chat",
+                "upstream_status": 200,
+            },
+            {
+                "request": {
+                    "messages": [
+                        {"role": "user", "content": "Earlier question"},
+                        {"role": "assistant", "content": "Earlier answer"},
+                        {"role": "user", "content": "Current question"},
+                    ],
+                },
+                "response": {
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "Current answer"},
+                        "finish_reason": "stop",
+                    }],
+                },
+            },
+            "/tmp/current-response.json",
+        )
+
+        windows, skipped = openai_windowed_from_episode(episode, max_seq_len=256)
+
+        self.assertEqual(len(windows), 1, skipped)
+        self.assertEqual(windows[0]["messages"][-1]["content"], "Current answer")
+
+    def test_dedup_fingerprint_ignores_provider_tool_call_ids(self):
+        def item(call_id):
+            return {
+                "messages": [
+                    {"role": "user", "content": "Look it up"},
+                    {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": '{"q":"x"}'},
+                    }]},
+                    {"role": "tool", "tool_call_id": call_id, "content": "result"},
+                    {"role": "assistant", "content": "Done"},
+                ],
+            }
+
+        self.assertEqual(
+            training_sample_fingerprint(item("call-provider-a")),
+            training_sample_fingerprint(item("call-provider-b")),
+        )
 
     def test_context_limit_supports_all_primary_formats(self):
         episode = self._tool_episode()

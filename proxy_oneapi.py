@@ -95,6 +95,94 @@ def detect_protocol_from_path(path: str) -> str:
     return "unknown"
 
 
+def _has_output_value(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value)
+    if isinstance(value, list):
+        return any(_has_output_value(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_output_value(item) for item in value.values())
+    return False
+
+
+def _stream_event_has_output_token(protocol: str, line: str) -> bool:
+    """Return True only when an SSE event contains generated model output."""
+    line = line.lstrip()
+    if not line.startswith("data:"):
+        return False
+    payload = line[5:].strip()
+    if not payload or payload == "[DONE]":
+        return False
+    try:
+        event = json.loads(payload)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(event, dict):
+        return False
+
+    if protocol == "openai-chat":
+        for choice in event.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta") or {}
+            if not isinstance(delta, dict):
+                delta = {}
+            if any(_has_output_value(delta.get(key)) for key in (
+                "content", "reasoning_content", "refusal",
+            )):
+                return True
+            function_call = delta.get("function_call") or {}
+            if isinstance(function_call, dict) and any(
+                _has_output_value(function_call.get(key)) for key in ("name", "arguments")
+            ):
+                return True
+            for tool_call in delta.get("tool_calls") or []:
+                if not isinstance(tool_call, dict):
+                    continue
+                function = tool_call.get("function") or {}
+                if isinstance(function, dict) and any(
+                    _has_output_value(function.get(key)) for key in ("name", "arguments")
+                ):
+                    return True
+            if _has_output_value(choice.get("text")):
+                return True
+        return False
+
+    if protocol == "anthropic-messages":
+        delta = event.get("delta") or {}
+        if isinstance(delta, dict) and any(
+            _has_output_value(delta.get(key))
+            for key in ("text", "thinking", "partial_json")
+        ):
+            return True
+        block = event.get("content_block") or {}
+        return isinstance(block, dict) and any(
+            _has_output_value(block.get(key))
+            for key in ("text", "thinking", "name", "input")
+        )
+
+    if protocol == "openai-responses":
+        event_type = str(event.get("type") or "")
+        if event_type.endswith(".delta"):
+            return _has_output_value(event.get("delta"))
+        if event_type.endswith(".added"):
+            item = event.get("item") or event.get("part") or {}
+            if isinstance(item, dict):
+                if any(_has_output_value(item.get(key)) for key in ("text", "name", "arguments")):
+                    return True
+                content = item.get("content") or []
+                if not isinstance(content, list):
+                    content = [content]
+                return any(
+                    isinstance(part, dict)
+                    and any(_has_output_value(part.get(key)) for key in ("text", "refusal"))
+                    for part in content
+                )
+        return False
+
+    return False
+
+
 def is_error_response_body(body: Any) -> bool:
     """Return True for HTTP-200 bodies that are provider-level failures.
 
@@ -496,7 +584,8 @@ class ProxyServer:
 
         await self.async_logger.info(f"🔄 {method} {protocol}: host={host}, path={rest_path}")
 
-        start_time = asyncio.get_event_loop().time()
+        start_time = asyncio.get_running_loop().time()
+        started_at = datetime.now()
 
         try:
             session = self.session
@@ -532,14 +621,11 @@ class ProxyServer:
             raw_request_body = request_body
             agent_meta = extract_agent_metadata(request.headers)
 
-            started_at = datetime.now()
             call_id = f"call-{started_at.strftime('%Y%m%d%H%M%S%f')}-{uuid.uuid4().hex[:8]}"
 
             await self.async_logger.info(
                 f"📝 {protocol}: host={host}, model={model_id}, stream={is_stream}, call_id={call_id}"
             )
-
-            first_token_at = None
 
             async with self._upstream_request(
                 session,
@@ -567,7 +653,7 @@ class ProxyServer:
                 if is_stream:
                     return await self._handle_stream(
                         request, resp, protocol, call_id, host, model_id,
-                        raw_request_body, started_at, first_token_at, agent_meta
+                        raw_request_body, started_at, start_time, agent_meta
                     )
                 # ========== 非流式 ==========
                 else:
@@ -651,7 +737,7 @@ class ProxyServer:
     async def _handle_stream(self, request: web.Request, resp, protocol: str, call_id: str,
                              host: str, model_id: str, raw_request_body: bytes,
                              started_at: datetime,
-                             first_token_at: Optional[datetime], agent_meta: dict) -> web.StreamResponse:
+                             request_started_monotonic: float, agent_meta: dict) -> web.StreamResponse:
         """处理流式响应：透传给客户端 + 整合保存"""
         headers = self._build_response_headers(resp)
         headers.setdefault("Content-Type", "text/event-stream")
@@ -661,6 +747,7 @@ class ProxyServer:
 
         merger = None
         completed_response = None
+        first_token_ms = None
         captured_stream_bytes = 0
         stream_capture_truncated = False
 
@@ -682,8 +769,10 @@ class ProxyServer:
 
                     await response.write(line_bytes)
 
-                    if first_token_at is None and line_str.startswith("data:"):
-                        first_token_at = datetime.now()
+                    if first_token_ms is None and _stream_event_has_output_token(protocol, line_str):
+                        first_token_ms = int(
+                            (asyncio.get_running_loop().time() - request_started_monotonic) * 1000
+                        )
 
                     if (
                         self.stream_capture_max_bytes > 0
@@ -753,8 +842,7 @@ class ProxyServer:
                     request_headers=list(request.headers.items()), upstream_provider=host,
                     upstream_model=model_id, client_model_alias=model_id,
                     started_at=started_at, finished_at=datetime.now(),
-                    first_token_ms=(int((first_token_at - started_at).total_seconds() * 1000)
-                                    if first_token_at else None),
+                    first_token_ms=first_token_ms,
                     upstream_status=200, stop_reason=stop_reason,
                     response_body=merged, is_stream=True, **agent_meta,
                 )
@@ -2070,7 +2158,7 @@ const i18n = {
     includeMetadataHint: '在每条样本中附加来源、模型、轨迹和统计等审计字段。会增加文件体积，通常不作为训练文本。Canonical 始终包含这些信息。',
     includeSkippedHint: '同时导出被质量规则标记为应跳过的样本，例如无法形成有效训练轨迹的调用。仅建议用于排查或人工复核。',
     includeToolsHint: '在 ShareGPT 对话开头写入可用工具定义，使工具调用轨迹具备完整上下文。可能明显增加每条记录的长度。',
-    contextLimitHint: '把长轨迹拆分为以 Assistant 消息为目标的窗口，并控制每条输出记录的估算长度。适合有固定上下文窗口的训练任务。',
+    contextLimitHint: '把每次捕获的响应作为唯一目标，并在预算内保留最近历史。适合有固定上下文窗口的训练任务。',
     maxSeqLenHint: '每条输出记录允许的最大估算 Token 数。估算包含消息、工具定义和结构化工具调用，不是 tokenizer 的精确计数。',
     charsPerTokenHint: '用于把字符数换算成 Token 的估算系数。数值越小，预算越保守；中文或代码较多时可适当调低。',
     prefixRatioHint: '系统提示、工具定义等固定前缀最多占总预算的比例。超出时会裁剪前缀，为对话历史和目标回复保留空间。',
@@ -2082,7 +2170,7 @@ const i18n = {
     formatCanonical: '信息最完整的中间格式，适合审计和二次转换。',
     formatToolSft: '保留结构化 tools、tool_calls 和 tool 结果。',
     formatOpenAI: 'OpenAI messages 格式，推理会写入 <think> 块。',
-    formatWindowed: '每条样本以一个 assistant 消息为训练目标，适合长轨迹。',
+    formatWindowed: '每次捕获的响应只生成一个目标样本，适合长轨迹。',
     formatShareGPT: 'ShareGPT 对话数组，工具轨迹使用文本标签表示。',
     contextLimitStatus: (limit, p95, maxTarget) => `每条输出记录不超过 ${limit} 估算 Token · P95 目标最低 ${p95} · 最大目标最低 ${maxTarget}`,
     actualMaxUnits: '实际最大上下文',
@@ -2121,7 +2209,7 @@ const i18n = {
     includeMetadataHint: 'Adds source, model, trajectory, and statistics fields for auditing. This increases file size and is normally not used as training text. Canonical always includes this information.',
     includeSkippedHint: 'Also exports samples rejected by quality rules, such as calls that cannot form a valid training trajectory. Recommended only for debugging or manual review.',
     includeToolsHint: 'Writes available tool definitions at the start of each ShareGPT conversation so tool calls have complete context. This can substantially increase record length.',
-    contextLimitHint: 'Splits long trajectories into windows that target individual Assistant messages and caps the estimated length of every output record. Use this for models with a fixed context window.',
+    contextLimitHint: 'Uses each captured response as the sole target and keeps recent history within the record budget. Use this for models with a fixed context window.',
     maxSeqLenHint: 'Maximum estimated tokens allowed in each output record. The estimate includes messages, tool definitions, and structured tool calls; it is not an exact tokenizer count.',
     charsPerTokenHint: 'Approximation used to convert characters into tokens. Lower values are more conservative; consider lowering it for Chinese-heavy or code-heavy data.',
     prefixRatioHint: 'Maximum share of the budget reserved for fixed prefixes such as system prompts and tool definitions. Excess prefix content is trimmed to preserve history and the target response.',
@@ -2133,7 +2221,7 @@ const i18n = {
     formatCanonical: 'Highest-fidelity intermediate format for auditing and further conversion.',
     formatToolSft: 'Preserves structured tools, tool_calls, and tool results.',
     formatOpenAI: 'OpenAI messages format with reasoning emitted in <think> blocks.',
-    formatWindowed: 'Each sample targets one assistant message and is suitable for long trajectories.',
+    formatWindowed: 'Each captured response produces one target sample for long trajectories.',
     formatShareGPT: 'ShareGPT conversation array with tool trajectories represented as text tags.',
     contextLimitStatus: (limit, p95, maxTarget) => `Each output record is capped at ${limit} estimated tokens · P95 target minimum ${p95} · maximum target minimum ${maxTarget}`,
     actualMaxUnits: 'Actual largest context',

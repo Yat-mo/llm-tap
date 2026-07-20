@@ -9,6 +9,7 @@ or tool-SFT formats without rereading the raw capture files.
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
@@ -163,12 +164,14 @@ def as_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, indent=2)
 
 
-def normalize_chat_message(message: Dict[str, Any]) -> Dict[str, Any]:
+def normalize_chat_message(message: Dict[str, Any], *, source: Optional[str] = None) -> Dict[str, Any]:
     message_type = "tool_result" if message.get("role") == "tool" else "message"
     out: Dict[str, Any] = {
         "type": message_type,
         "role": message.get("role") or "assistant",
     }
+    if source:
+        out["source"] = source
     if "name" in message:
         out["name"] = message.get("name")
     if "content" in message:
@@ -312,13 +315,17 @@ def extract_harness(messages: List[Dict[str, Any]], request: Dict[str, Any]) -> 
 def convert_openai_chat(row: Dict[str, Any], raw: Dict[str, Any], raw_path: str) -> Dict[str, Any]:
     request = raw.get("request") or {}
     response = raw.get("response") or {}
-    messages = [normalize_chat_message(m) for m in request.get("messages") or [] if isinstance(m, dict)]
+    messages = [
+        normalize_chat_message(message, source="request.messages")
+        for message in request.get("messages") or []
+        if isinstance(message, dict)
+    ]
 
     choices = response.get("choices") or []
     if choices and isinstance(choices[0], dict):
         assistant = choices[0].get("message")
         if isinstance(assistant, dict):
-            messages.append(normalize_chat_message(assistant))
+            messages.append(normalize_chat_message(assistant, source="response.choices"))
 
     return build_episode(row, raw, raw_path, messages, request, response)
 
@@ -486,16 +493,23 @@ def build_episode(
     tool_call_count = sum(len(m.get("tool_calls") or []) for m in messages)
     tool_result_count = sum(1 for m in messages if m.get("type") == "tool_result" or m.get("role") == "tool")
     assistant_messages = sum(1 for m in messages if m.get("role") == "assistant" and m.get("type") == "message")
-    assistant_targets = sum(
-        1
+    meaningful_assistant_messages = [
+        message
         for message in messages
         if message.get("role") == "assistant"
         and (
             bool(message.get("tool_calls"))
             or bool(message.get("reasoning"))
+            or bool(message.get("summary"))
             or bool(as_text(message.get("content")).strip())
         )
-    )
+    ]
+    response_targets = [
+        message
+        for message in meaningful_assistant_messages
+        if str(message.get("source") or "").startswith("response.")
+    ]
+    assistant_targets = 1 if response_targets else min(1, len(meaningful_assistant_messages))
 
     response_issue = None
     if isinstance(response, dict):
@@ -626,25 +640,27 @@ def minimal_window_units_for_episode(
     chars_per_token: float = 4.0,
 ) -> Tuple[List[Dict[str, Any]], Counter]:
     skipped = Counter()
-    item = openai_from_episode(episode, include_metadata=False)
+    item = openai_from_episode(episode, include_metadata=False, mark_targets=True)
     if item is None:
         skipped["empty_openai_messages"] += 1
         return [], skipped
 
     messages = item.get("messages") or []
+    target_indexes = assistant_target_indexes(messages)
+    for message in messages:
+        message.pop(TARGET_MESSAGE_MARKER, None)
     first_assistant_idx = next(
         (idx for idx, message in enumerate(messages) if message.get("role") == "assistant"),
         None,
     )
-    if first_assistant_idx is None:
+    if first_assistant_idx is None or not target_indexes:
         skipped["no_assistant_target"] += 1
         return [], skipped
 
     prefix = messages[:first_assistant_idx]
     rows: List[Dict[str, Any]] = []
-    for target_idx, target in enumerate(messages):
-        if target.get("role") != "assistant":
-            continue
+    for target_idx in target_indexes:
+        target = messages[target_idx]
         if not target.get("content") and not target.get("tool_calls"):
             skipped["empty_assistant_target"] += 1
             continue
@@ -796,6 +812,7 @@ def export_dataset(
 ) -> Dict[str, Any]:
     exported = 0
     skipped = Counter()
+    seen: set[str] = set()
 
     def rows():
         nonlocal exported
@@ -806,6 +823,8 @@ def export_dataset(
             assert episode is not None
             if episode["quality"]["skip"] and not include_skipped:
                 skipped[episode["quality"]["skip_reason"]] += 1
+                continue
+            if is_duplicate_training_sample(seen, episode_training_fingerprint(episode), skipped):
                 continue
             exported += 1
             yield episode
@@ -923,6 +942,7 @@ def export_sharegpt_dataset(
 ) -> Dict[str, Any]:
     exported = 0
     skipped = Counter()
+    seen: set[str] = set()
 
     def rows():
         nonlocal exported
@@ -941,6 +961,8 @@ def export_sharegpt_dataset(
             )
             if item is None:
                 skipped["empty_sharegpt_conversation"] += 1
+                continue
+            if is_duplicate_training_sample(seen, training_sample_fingerprint(item), skipped):
                 continue
             exported += 1
             yield item
@@ -1068,6 +1090,7 @@ def export_tool_sft_dataset(
 ) -> Dict[str, Any]:
     exported = 0
     skipped = Counter()
+    seen: set[str] = set()
 
     def rows():
         nonlocal exported
@@ -1082,6 +1105,8 @@ def export_tool_sft_dataset(
             item = tool_sft_from_episode(episode, include_metadata=include_metadata)
             if item is None:
                 skipped["empty_tool_sft_messages"] += 1
+                continue
+            if is_duplicate_training_sample(seen, training_sample_fingerprint(item), skipped):
                 continue
             exported += 1
             yield item
@@ -1144,18 +1169,23 @@ def openai_tool_call(tool_call: Dict[str, Any], fallback_id: str) -> Dict[str, A
     }
 
 
+TARGET_MESSAGE_MARKER = "_llm_tap_target"
+
+
 def openai_from_episode(
     episode: Dict[str, Any],
     include_metadata: bool = False,
+    mark_targets: bool = False,
 ) -> Optional[Dict[str, Any]]:
     messages: List[Dict[str, Any]] = []
     pending_assistant: Optional[Dict[str, Any]] = None
+    pending_assistant_is_target = False
     pending_reasoning: List[str] = []
     tool_names_by_id: Dict[str, str] = {}
     tool_call_seq = 0
 
     def flush_assistant() -> None:
-        nonlocal pending_assistant, pending_reasoning
+        nonlocal pending_assistant, pending_assistant_is_target, pending_reasoning
         if not pending_assistant:
             return
         content = as_text(pending_assistant.get("content"))
@@ -1166,21 +1196,27 @@ def openai_from_episode(
         tool_calls = pending_assistant.get("tool_calls") or []
         if tool_calls:
             out["tool_calls"] = tool_calls
+        if mark_targets and pending_assistant_is_target:
+            out[TARGET_MESSAGE_MARKER] = True
         if out["content"] or out.get("tool_calls"):
             messages.append(out)
         pending_assistant = None
+        pending_assistant_is_target = False
 
     for message in episode.get("messages") or []:
         message_type = message.get("type")
         role = message.get("role")
+        is_response_output = str(message.get("source") or "").startswith("response.")
 
         if message_type == "reasoning":
+            pending_assistant_is_target = pending_assistant_is_target or is_response_output
             text = reasoning_text(message.get("summary"))
             if text:
                 pending_reasoning.append(text)
             continue
 
         if message_type == "tool_call":
+            pending_assistant_is_target = pending_assistant_is_target or is_response_output
             if pending_assistant is None:
                 pending_assistant = {"role": "assistant", "content": "", "tool_calls": []}
             for tool_call in message.get("tool_calls") or []:
@@ -1208,6 +1244,7 @@ def openai_from_episode(
             continue
 
         if role == "assistant":
+            pending_assistant_is_target = pending_assistant_is_target or is_response_output
             if pending_assistant is None:
                 pending_assistant = {"role": "assistant", "content": "", "tool_calls": []}
             content = as_text(message.get("content"))
@@ -1253,6 +1290,111 @@ def openai_from_episode(
     return item
 
 
+def assistant_target_indexes(messages: List[Dict[str, Any]]) -> List[int]:
+    """Return current-response targets, falling back to the last assistant for legacy data."""
+    marked = [
+        idx
+        for idx, message in enumerate(messages)
+        if message.get("role") == "assistant" and message.get(TARGET_MESSAGE_MARKER)
+    ]
+    if marked:
+        return marked
+    fallback = [
+        idx
+        for idx, message in enumerate(messages)
+        if message.get("role") == "assistant"
+        and (message.get("content") or message.get("tool_calls"))
+    ]
+    return fallback[-1:] if fallback else []
+
+
+def _fingerprint_arguments(arguments: Any) -> Any:
+    if not isinstance(arguments, str):
+        return arguments
+    try:
+        return json.loads(arguments)
+    except json.JSONDecodeError:
+        return arguments
+
+
+def _fingerprint_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Canonicalize training messages while ignoring provider-generated call IDs."""
+    tool_ids: Dict[str, str] = {}
+    next_tool_id = 1
+    normalized: List[Dict[str, Any]] = []
+
+    def stable_tool_id(value: Any) -> Optional[str]:
+        nonlocal next_tool_id
+        if value is None:
+            return None
+        key = str(value)
+        if key not in tool_ids:
+            tool_ids[key] = f"call_{next_tool_id}"
+            next_tool_id += 1
+        return tool_ids[key]
+
+    for message in messages:
+        out = {
+            key: copy.deepcopy(message.get(key))
+            for key in ("role", "content", "name", "reasoning_content")
+            if key in message
+        }
+        tool_calls = []
+        for tool_call in message.get("tool_calls") or []:
+            function = tool_call.get("function") or {}
+            tool_calls.append({
+                "id": stable_tool_id(tool_call.get("id")),
+                "type": tool_call.get("type") or "function",
+                "function": {
+                    "name": function.get("name"),
+                    "arguments": _fingerprint_arguments(function.get("arguments")),
+                },
+            })
+        if tool_calls:
+            out["tool_calls"] = tool_calls
+        if message.get("tool_call_id") is not None:
+            out["tool_call_id"] = stable_tool_id(message.get("tool_call_id"))
+        normalized.append(out)
+    return normalized
+
+
+def training_sample_fingerprint(item: Dict[str, Any]) -> str:
+    """Hash only model-training content, excluding capture IDs and export metadata."""
+    if isinstance(item.get("messages"), list):
+        payload = {
+            "messages": _fingerprint_messages(item.get("messages") or []),
+            "tools": item.get("tools") or [],
+        }
+    elif isinstance(item.get("conversations"), list):
+        payload = {"conversations": item.get("conversations") or []}
+    else:
+        payload = item
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def episode_training_fingerprint(episode: Dict[str, Any]) -> str:
+    item = openai_from_episode(episode, include_metadata=False)
+    payload = item or {"messages": episode.get("messages") or []}
+    payload["tools"] = [
+        tool_definition_for_training(tool)
+        for tool in episode.get("tools") or []
+    ]
+    return training_sample_fingerprint(payload)
+
+
+def is_duplicate_training_sample(
+    seen: set[str],
+    fingerprint: str,
+    skipped: Counter,
+) -> bool:
+    if fingerprint in seen:
+        skipped["duplicate_training_sample"] += 1
+        return True
+    seen.add(fingerprint)
+    return False
+
+
 def export_openai_dataset(
     db_path: str,
     out_path: str,
@@ -1263,6 +1405,7 @@ def export_openai_dataset(
 ) -> Dict[str, Any]:
     exported = 0
     skipped = Counter()
+    seen: set[str] = set()
 
     def rows():
         nonlocal exported
@@ -1277,6 +1420,8 @@ def export_openai_dataset(
             item = openai_from_episode(episode, include_metadata=include_metadata)
             if item is None:
                 skipped["empty_openai_messages"] += 1
+                continue
+            if is_duplicate_training_sample(seen, training_sample_fingerprint(item), skipped):
                 continue
             exported += 1
             yield item
@@ -1438,26 +1583,28 @@ def openai_windowed_from_episode(
     include_metadata: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Counter]:
     skipped = Counter()
-    item = openai_from_episode(episode, include_metadata=False)
+    item = openai_from_episode(episode, include_metadata=False, mark_targets=True)
     if item is None:
         skipped["empty_openai_messages"] += 1
         return [], skipped
 
     messages = item.get("messages") or []
+    target_indexes = assistant_target_indexes(messages)
+    for message in messages:
+        message.pop(TARGET_MESSAGE_MARKER, None)
     first_assistant_idx = next(
         (idx for idx, message in enumerate(messages) if message.get("role") == "assistant"),
         None,
     )
-    if first_assistant_idx is None:
+    if first_assistant_idx is None or not target_indexes:
         skipped["no_assistant_target"] += 1
         return [], skipped
 
     prefix = copy.deepcopy(messages[:first_assistant_idx])
     windows: List[Dict[str, Any]] = []
 
-    for target_idx, target_message in enumerate(messages):
-        if target_message.get("role") != "assistant":
-            continue
+    for target_idx in target_indexes:
+        target_message = messages[target_idx]
         if not target_message.get("content") and not target_message.get("tool_calls"):
             skipped["empty_assistant_target"] += 1
             continue
@@ -1546,6 +1693,7 @@ def export_openai_windowed_dataset(
     source_episodes = 0
     skipped = Counter()
     max_estimated_units = 0
+    seen: set[str] = set()
 
     def rows():
         nonlocal exported, source_episodes, max_estimated_units
@@ -1565,6 +1713,17 @@ def export_openai_windowed_dataset(
                 include_metadata=include_metadata,
             )
             skipped.update(window_skipped)
+            if not windows:
+                continue
+            windows = [
+                window
+                for window in windows
+                if not is_duplicate_training_sample(
+                    seen,
+                    training_sample_fingerprint(window),
+                    skipped,
+                )
+            ]
             if not windows:
                 continue
             source_episodes += 1
@@ -1908,6 +2067,7 @@ def export_constrained_dataset(
     source_episodes = 0
     max_estimated_units = 0
     skipped = Counter()
+    seen: set[str] = set()
 
     def rows():
         nonlocal exported, source_episodes, max_estimated_units
@@ -1929,6 +2089,17 @@ def export_constrained_dataset(
                 include_tools=include_tools,
             )
             skipped.update(item_skipped)
+            if not items:
+                continue
+            items = [
+                item
+                for item in items
+                if not is_duplicate_training_sample(
+                    seen,
+                    training_sample_fingerprint(item),
+                    skipped,
+                )
+            ]
             if not items:
                 continue
             source_episodes += 1

@@ -187,6 +187,8 @@ Organized by host + date. Each file is one complete call.
 
 **Request and response are in the same file.** No protocol conversion — each protocol's native structure is preserved.
 
+For streaming calls, `first_token_ms` measures the first generated text, reasoning, or tool-call payload. SSE lifecycle events such as role-only chunks, `message_start`, and `response.created` are excluded.
+
 If the upstream returns HTTP 200 but the JSON body itself is a provider-level error, such as `{"code":500,"msg":"404 NOT_FOUND","success":false}`, a top-level `error`, an Anthropic streaming `type=error` event, or Responses `status=failed/incomplete`, the proxy still relays it to the client but does not save it as training data.
 
 ### Protocol Fidelity
@@ -259,7 +261,9 @@ Export OpenAI sliding-window fine-tuning JSONL, experimental and budgeted at 409
 python export_harness_dataset.py export --format openai_windowed --max-seq-len 4096 --out data/openai_windowed.jsonl
 ```
 
-`openai_windowed` splits a long trajectory into multiple examples. Each example targets one `assistant` message, while preserving a fixed prefix and as much recent history as fits. Because the exporter does not know the final training model's tokenizer, the window budget uses a heuristic `JSON characters / --chars-per-token` estimate by default; `--chars-per-token` defaults to `4.0`. If the system prompt is too long, the exporter compacts the `system` prefix according to `--prefix-budget-ratio` so recent history and the target assistant message still have budget.
+`openai_windowed` produces one target sample per captured API response, while preserving a fixed prefix and as much recent history as fits. Earlier `assistant` messages from the request remain context instead of becoming duplicate targets. For captures created before response-source metadata existed, the last `assistant` message is used as the target. Because the exporter does not know the final training model's tokenizer, the window budget uses a heuristic `JSON characters / --chars-per-token` estimate by default; `--chars-per-token` defaults to `4.0`. If the system prompt is too long, the exporter compacts the `system` prefix according to `--prefix-budget-ratio` so recent history and the target assistant message still have budget.
+
+All export formats skip semantically identical training samples by default. Provider-generated tool call IDs are normalized for comparison, and the export report records removed rows as `duplicate_training_sample`.
 
 By default, the exporter reads the desktop app database at `~/.llm-tap/calls.db`. To inspect the development database in the current directory:
 
@@ -373,7 +377,7 @@ Visit `http://127.0.0.1:12345/` in a browser for the management interface. The m
 
 The UI supports call details, statistics, English/Chinese labels, and the formats listed above. Inspection and export use the same immutable selection; the UI never silently falls back to a full-database export. Generated files are restricted to `data/exports/` under the active data directory and can be downloaded from the page.
 
-Canonical, ShareGPT, tool SFT, and OpenAI exports support **Limit context per record**. When enabled, each sample targets one assistant message, keeps the fixed prefix and nearest complete history, preserves complete tool-call/result groups, and compacts oversized tool results or system prefixes to fit the budget. The legacy `openai_windowed` format remains available for compatibility. For long trajectories, inspect first and use the reported window budget to choose `max_seq_len`.
+Canonical, ShareGPT, tool SFT, and OpenAI exports support **Limit context per record**. When enabled, each captured response becomes one target sample, keeps the fixed prefix and nearest complete history, preserves complete tool-call/result groups, and compacts oversized tool results or system prefixes to fit the budget. The legacy `openai_windowed` format remains available for compatibility. For long trajectories, inspect first and use the reported window budget to choose `max_seq_len`.
 
 The proxy listens on `127.0.0.1` by default. Data browsing is protected separately from transparent forwarding; without `ui_tokens`, the Web UI and `/api/*` data endpoints are only available from local loopback.
 

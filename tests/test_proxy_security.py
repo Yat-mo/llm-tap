@@ -12,6 +12,7 @@ from proxy_oneapi import (
     upstream_host_allowed,
     verify_auth,
     load_config,
+    _stream_event_has_output_token,
 )
 from raw_storage import _sanitize_headers, _sanitize_request_path, _write_json_sync
 
@@ -224,6 +225,46 @@ class ProxyTokenTests(unittest.TestCase):
         self.assertEqual(result, "request-context")
         self.assertEqual(session.call[0], "POST")
         self.assertFalse(session.call[2]["allow_redirects"])
+
+
+class StreamTimingTests(unittest.TestCase):
+    def test_openai_chat_ignores_role_chunk_and_detects_content(self):
+        self.assertFalse(_stream_event_has_output_token(
+            "openai-chat",
+            'data: {"choices":[{"delta":{"role":"assistant"}}]}',
+        ))
+        self.assertTrue(_stream_event_has_output_token(
+            "openai-chat",
+            'data: {"choices":[{"delta":{"content":"H"}}]}',
+        ))
+        self.assertFalse(_stream_event_has_output_token(
+            "openai-chat",
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1"}]}}]}',
+        ))
+
+    def test_anthropic_ignores_lifecycle_events_and_detects_delta(self):
+        self.assertFalse(_stream_event_has_output_token(
+            "anthropic-messages",
+            'data: {"type":"message_start","message":{"role":"assistant"}}',
+        ))
+        self.assertTrue(_stream_event_has_output_token(
+            "anthropic-messages",
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"H"}}',
+        ))
+
+    def test_responses_ignores_created_event_and_detects_text_delta(self):
+        self.assertFalse(_stream_event_has_output_token(
+            "openai-responses",
+            'data: {"type":"response.created","response":{"status":"in_progress"}}',
+        ))
+        self.assertTrue(_stream_event_has_output_token(
+            "openai-responses",
+            'data: {"type":"response.output_text.delta","delta":"H"}',
+        ))
+        self.assertFalse(_stream_event_has_output_token(
+            "openai-responses",
+            'data: {"type":"response.output_item.added","item":{"type":"message","content":[]}}',
+        ))
 
 
 if __name__ == "__main__":

@@ -191,6 +191,8 @@ data/calls/
 
 **问和答在同一个文件里**，不做任何协议转换，保留各协议的原生结构。
 
+对于流式调用，`first_token_ms` 从请求开始计时，到首个生成文本、推理内容或工具调用负载为止；仅包含角色的 chunk、`message_start`、`response.created` 等 SSE 生命周期事件不会计入。
+
 如果上游返回 HTTP 200，但 JSON 响应体本身表示业务错误（例如 `{"code":500,"msg":"404 NOT_FOUND","success":false}`、顶层 `error`、Anthropic 流式 `type=error` 事件，或 Responses `status=failed/incomplete`），代理仍会把响应原样返回给客户端，但不会保存为训练数据。
 
 ### 协议保真
@@ -263,7 +265,9 @@ python export_harness_dataset.py export --format openai --out data/openai_finetu
 python export_harness_dataset.py export --format openai_windowed --max-seq-len 4096 --out data/openai_windowed.jsonl
 ```
 
-`openai_windowed` 会把一条长轨迹切成多条样本，每条样本以一个 `assistant` 消息作为训练目标，保留固定前缀和尽量近的历史轨迹。由于导出器不知道最终被训练模型的 tokenizer，窗口预算默认使用 `JSON 字符数 / --chars-per-token` 的启发式估算，`--chars-per-token` 默认是 `4.0`。如果系统提示过长，导出器会按 `--prefix-budget-ratio` 压缩 `system` 前缀，给最近历史和目标 assistant 留预算。
+`openai_windowed` 每次捕获的 API 响应只生成一个目标样本，同时保留固定前缀和尽量近的历史轨迹。请求中已有的 `assistant` 消息只作为上下文，不再被重复当作训练目标。对于尚未包含响应来源标记的旧捕获数据，导出器会使用最后一条 `assistant` 消息作为目标。由于导出器不知道最终被训练模型的 tokenizer，窗口预算默认使用 `JSON 字符数 / --chars-per-token` 的启发式估算，`--chars-per-token` 默认是 `4.0`。如果系统提示过长，导出器会按 `--prefix-budget-ratio` 压缩 `system` 前缀，给最近历史和目标 assistant 留预算。
+
+所有导出格式默认跳过语义完全相同的训练样本；比较时会规范化服务商生成的工具调用 ID，导出报告以 `duplicate_training_sample` 记录去除数量。
 
 默认读取桌面应用数据目录 `~/.llm-tap/calls.db`。如果要读取当前目录的开发数据库：
 
@@ -377,7 +381,7 @@ LLM_TAP_DATA_DIR=/path/to/llm-tap-data python3 tray_app.py
 
 界面还支持调用详情、统计概览和中英文标签。检查和导出使用同一组不可变的选择集合，不会悄悄退回全量数据库导出。生成文件固定保存在当前数据目录的 `data/exports/`，可从页面直接下载。
 
-Canonical、ShareGPT、tool SFT 和 OpenAI 格式都支持“限制每条记录上下文”。启用后，每条样本以一个 assistant 消息作为目标，保留固定前缀和最近的完整历史，保持完整的工具调用/结果组，并按预算压缩过长的工具结果或 system 前缀。原有 `openai_windowed` 格式继续保留兼容。长轨迹建议先检查，再根据页面报告的窗口预算选择 `max_seq_len`。
+Canonical、ShareGPT、tool SFT 和 OpenAI 格式都支持“限制每条记录上下文”。启用后，每次捕获的响应只生成一个目标样本，保留固定前缀和最近的完整历史，保持完整的工具调用/结果组，并按预算压缩过长的工具结果或 system 前缀。原有 `openai_windowed` 格式继续保留兼容。长轨迹建议先检查，再根据页面报告的窗口预算选择 `max_seq_len`。
 
 代理默认只监听 `127.0.0.1`。数据浏览访问控制和透明转发是分开的；未配置 `ui_tokens` 时，Web 管理界面和 `/api/*` 数据接口只允许本机回环地址访问。
 

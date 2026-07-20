@@ -11,7 +11,7 @@
 3. 在“数据导出”页检查这组选择，再选择目标格式和上下文预算。
 4. 只有确认结果后才导出；生成文件只包含这组调用。
 
-如果训练框架没有特殊要求，优先选择 `openai`（普通消息微调）或 `tool_sft`（结构化工具调用）。需要保留原始信息、后续继续转换时选择 `canonical`；需要把长轨迹拆成多个 assistant 目标样本时选择 `openai_windowed`。
+如果训练框架没有特殊要求，优先选择 `openai`（普通消息微调）或 `tool_sft`（结构化工具调用）。需要保留原始信息、后续继续转换时选择 `canonical`；需要在上下文预算内保留长轨迹时选择 `openai_windowed`。
 
 ## 数据流
 
@@ -233,7 +233,7 @@ python export_harness_dataset.py export \
   --out data/openai_windowed.jsonl
 ```
 
-这是实验性长轨迹滑窗格式。输出仍然是 OpenAI messages JSONL，但一条长 episode 会被切成多条训练样本。
+这是实验性长轨迹滑窗格式。输出仍然是 OpenAI messages JSONL，每次捕获的 API 响应只生成一个目标样本。
 
 每条 window 的结构：
 
@@ -249,8 +249,8 @@ python export_harness_dataset.py export \
 
 窗口构造原则：
 
-1. 找出 episode 中每一条可训练的 `assistant` 消息。
-2. 以该 assistant 作为 target。
+1. 找出本次捕获响应产生的 `assistant` 输出；请求里的旧 assistant 消息只作为历史。
+2. 以本次响应作为唯一 target；旧数据缺少来源标记时使用最后一条 assistant。
 3. 固定保留第一条 assistant 之前的前缀。
 4. 从 target 前一条消息开始，按轨迹组倒序塞入最近历史。
 5. 如果工具返回太长，保留尾部并加 `"[...truncated...]"` 标记。
@@ -261,8 +261,10 @@ python export_harness_dataset.py export \
 
 - 长 Agent 轨迹常常超过训练 `cutoff_len`
 - 直接截断只会训练开头，学不到后半段修复和决策
-- 以 assistant 决策点为目标滑窗，可以让每一步工具调用和最终回复都成为训练目标
+- 以本次实际响应为目标，可避免递增会话在后续调用里反复训练旧 assistant 回复
 - 训练框架通常会对 assistant 之前的上下文做 loss mask，只对 assistant 生成部分计算 loss
+
+所有导出格式都会对训练内容做语义去重。比较时忽略捕获 ID、导出元数据以及服务商随机生成的工具调用 ID；被去除的重复项会计入报告的 `skipped.duplicate_training_sample`。
 
 `--max-seq-len` 对会话层级的影响：
 

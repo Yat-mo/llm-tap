@@ -167,6 +167,47 @@ class DatasetExportServiceTests(unittest.TestCase):
                 self.assertEqual(result["written"], 2)
                 self.assertLessEqual(result["max_estimated_units"], 512)
 
+    def test_exports_deduplicate_identical_training_samples(self):
+        duplicate_raw_path = os.path.join(os.path.dirname(self.raw_path), "call-duplicate.json")
+        with open(self.raw_path, "r", encoding="utf-8") as source:
+            duplicate = json.load(source)
+        duplicate["response"]["id"] = "chat-retry"
+        with open(duplicate_raw_path, "w", encoding="utf-8") as target:
+            json.dump(duplicate, target)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "call-duplicate", "openai-chat", "api.example.com", "test-model",
+                    "2026-07-18T14:00:00", "2026-07-18T14:00:01", 1000,
+                    200, "stop", os.path.relpath(duplicate_raw_path, self.temp_dir.name), 0,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        for export_format in sorted(EXPORT_FORMATS):
+            with self.subTest(export_format=export_format):
+                result = run_export(self.db_path, {
+                    "format": export_format,
+                    "max_seq_len": 512,
+                })
+                self.assertEqual(result["written"], 2)
+                self.assertEqual(result["skipped"].get("duplicate_training_sample"), 1)
+
+        for export_format in ("canonical", "openai", "sharegpt", "tool_sft"):
+            with self.subTest(export_format=export_format, context_limited=True):
+                result = run_export(self.db_path, {
+                    "format": export_format,
+                    "context_limit": True,
+                    "max_seq_len": 512,
+                })
+                self.assertEqual(result["written"], 2)
+                self.assertEqual(result["skipped"].get("duplicate_training_sample"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
