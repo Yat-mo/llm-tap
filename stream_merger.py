@@ -107,9 +107,15 @@ class OpenAIChatMerger:
         self.tool_calls: Dict[int, Dict[str, Any]] = {}
         self.finish_reason: Optional[str] = None
         self.usage: Optional[Dict[str, Any]] = None
+        self.error_response: Optional[Dict[str, Any]] = None
 
     def feed(self, chunk: dict) -> None:
         if not isinstance(chunk, dict):
+            return
+
+        has_error = "error" in chunk and chunk.get("error") is not None
+        if has_error or chunk.get("success") is False or chunk.get("type") == "error":
+            self.error_response = json.loads(json.dumps(chunk))
             return
 
         if self.response_id is None and "id" in chunk:
@@ -181,6 +187,9 @@ class OpenAIChatMerger:
         return evt
 
     def result(self) -> dict:
+        if self.error_response is not None:
+            return self.error_response
+
         content = "".join(self.content_parts)
         message: Dict[str, Any] = {
             "role": self.role,

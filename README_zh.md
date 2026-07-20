@@ -78,8 +78,11 @@
 
 ```bash
 pip install -r requirements-app.txt
+cp config.example.json config.json
 python3 proxy_oneapi.py -p 12345
 ```
+
+`config.json` 可能包含代理或 Web UI 令牌，因此已加入 Git 忽略列表。请勿把真实凭据写入 `config.example.json`。
 
 ### 2. 配置客户端
 

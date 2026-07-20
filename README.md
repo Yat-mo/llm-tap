@@ -74,8 +74,11 @@ The tray app starts the proxy on port `12345` by default. Open the Web UI from t
 
 ```bash
 pip install -r requirements-app.txt
+cp config.example.json config.json
 python3 proxy_oneapi.py -p 12345
 ```
+
+`config.json` is intentionally ignored by Git because it may contain proxy or UI tokens. Keep real credentials out of `config.example.json`.
 
 ### 2. Configure client
 

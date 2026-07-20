@@ -146,6 +146,8 @@ class DatasetExportServiceTests(unittest.TestCase):
                 self.assertIsNotNone(path)
                 self.assertTrue(os.path.isfile(path))
                 self.assertGreater(result["size_bytes"], 0)
+                if os.name != "nt":
+                    self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
                 if export_format == "openai_windowed":
                     self.assertLessEqual(result["max_estimated_units"], result["max_seq_len"])
 

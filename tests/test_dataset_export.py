@@ -2,6 +2,9 @@ import unittest
 
 from export_harness_dataset import (
     constrained_format_from_episode,
+    convert_anthropic_messages,
+    convert_openai_chat,
+    convert_openai_responses,
     estimate_context_item_units,
     estimate_openai_messages_units,
     openai_from_episode,
@@ -60,6 +63,134 @@ class OpenAIExportTests(unittest.TestCase):
         self.assertEqual(messages[2]["tool_calls"][0]["function"]["arguments"], '{"q":"x"}')
         self.assertEqual(messages[3]["tool_call_id"], "call-1")
         self.assertEqual(messages[-1], {"role": "assistant", "content": "Finished."})
+
+    def test_responses_string_input_is_preserved_as_user_message(self):
+        episode = convert_openai_responses(
+            {
+                "call_id": "responses-string",
+                "protocol": "openai-responses",
+                "upstream_status": 200,
+            },
+            {
+                "request": {"input": "Hello from a string input"},
+                "response": {
+                    "id": "resp-1",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Hi"}],
+                    }],
+                },
+            },
+            "/tmp/responses-string.json",
+        )
+
+        self.assertEqual(
+            [(message.get("role"), message.get("content")) for message in episode["messages"]],
+            [("user", "Hello from a string input"), ("assistant", "Hi")],
+        )
+
+    def test_anthropic_tool_use_and_result_are_structured(self):
+        episode = convert_anthropic_messages(
+            {
+                "call_id": "anthropic-tools",
+                "protocol": "anthropic-messages",
+                "upstream_status": 200,
+            },
+            {
+                "request": {
+                    "tools": [{
+                        "name": "lookup",
+                        "description": "Look up a value",
+                        "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                    }],
+                    "messages": [
+                        {"role": "user", "content": [{"type": "text", "text": "Find x"}]},
+                        {"role": "assistant", "content": [{
+                            "type": "tool_use", "id": "toolu-1", "name": "lookup", "input": {"q": "x"},
+                        }]},
+                        {"role": "user", "content": [{
+                            "type": "tool_result", "tool_use_id": "toolu-1", "content": "result-x",
+                        }]},
+                    ],
+                },
+                "response": {
+                    "content": [{"type": "text", "text": "Done"}],
+                    "stop_reason": "end_turn",
+                },
+            },
+            "/tmp/anthropic-tools.json",
+        )
+
+        self.assertEqual(episode["stats"]["tool_call_count"], 1)
+        self.assertEqual(episode["stats"]["tool_result_count"], 1)
+        tool_call = next(message for message in episode["messages"] if message["type"] == "tool_call")
+        tool_result = next(message for message in episode["messages"] if message["type"] == "tool_result")
+        self.assertEqual(tool_call["tool_calls"][0]["id"], "toolu-1")
+        self.assertEqual(tool_call["tool_calls"][0]["function"]["arguments"], {"q": "x"})
+        self.assertEqual(tool_result["tool_call_id"], "toolu-1")
+        self.assertEqual(tool_result["content"], "result-x")
+        self.assertEqual(episode["tools"][0]["parameters"]["type"], "object")
+
+    def test_truncated_capture_is_skipped_by_default(self):
+        episode = convert_openai_chat(
+            {
+                "call_id": "truncated",
+                "protocol": "openai-chat",
+                "upstream_status": 200,
+            },
+            {
+                "request": {"messages": [{"role": "user", "content": "Hello"}]},
+                "response": {
+                    "choices": [{"message": {"role": "assistant", "content": "partial"}}],
+                    "_llm_tap_truncated": True,
+                },
+            },
+            "/tmp/truncated.json",
+        )
+
+        self.assertTrue(episode["quality"]["skip"])
+        self.assertEqual(episode["quality"]["skip_reason"], "capture_truncated")
+
+    def test_failed_responses_capture_is_skipped(self):
+        episode = convert_openai_responses(
+            {
+                "call_id": "failed-response",
+                "protocol": "openai-responses",
+                "upstream_status": 200,
+            },
+            {
+                "request": {"input": "Hello"},
+                "response": {
+                    "id": "resp-failed",
+                    "status": "failed",
+                    "error": {"message": "provider failed"},
+                },
+            },
+            "/tmp/failed-response.json",
+        )
+
+        self.assertTrue(episode["quality"]["skip"])
+        self.assertEqual(episode["quality"]["skip_reason"], "provider_error")
+        self.assertFalse(episode["labels"]["success"])
+
+    def test_http_200_provider_error_code_is_skipped(self):
+        episode = convert_openai_chat(
+            {
+                "call_id": "provider-error-code",
+                "protocol": "openai-chat",
+                "upstream_status": 200,
+            },
+            {
+                "request": {"messages": [{"role": "user", "content": "Hello"}]},
+                "response": {"code": "429", "message": "rate limited"},
+            },
+            "/tmp/provider-error-code.json",
+        )
+
+        self.assertTrue(episode["quality"]["skip"])
+        self.assertEqual(episode["quality"]["skip_reason"], "provider_error")
 
     def test_windowed_samples_end_at_assistant_targets_within_budget(self):
         episode = {

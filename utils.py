@@ -3,7 +3,6 @@
 """
 
 import logging
-import asyncio
 import aiosqlite
 import os
 import ssl
@@ -12,6 +11,8 @@ from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
 from queue import Queue
 from typing import Optional
+
+from secure_io import ensure_private_file
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -161,6 +162,7 @@ async def init_db_path(db_path: str = "calls.db") -> str:
     conn = None
     try:
         conn = await aiosqlite.connect(db_path)
+        ensure_private_file(db_path)
         await conn.commit()
         logger.info("Database initialized")
     except Exception as e:

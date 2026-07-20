@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 import pystray
 
 from raw_storage import register_call_saved_callback
+from secure_io import ensure_private_directory, open_private_text
 
 
 DEFAULT_PORT = 12345
@@ -58,8 +59,8 @@ def _load_settings() -> dict:
 
 
 def _save_settings(settings: dict) -> None:
-    os.makedirs(DEFAULT_DATA_DIR, exist_ok=True)
-    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+    ensure_private_directory(DEFAULT_DATA_DIR)
+    with open_private_text(SETTINGS_FILE) as f:
         json.dump(settings, f, ensure_ascii=False, indent=2)
 
 
@@ -212,7 +213,7 @@ class TrayApp:
     def _start_proxy(self) -> None:
         import proxy_oneapi
 
-        os.makedirs(self.data_dir, exist_ok=True)
+        ensure_private_directory(self.data_dir)
         os.chdir(self.data_dir)
         self.proxy_handle = proxy_oneapi.start_proxy_in_thread(
             port=self.port,
@@ -263,7 +264,7 @@ class TrayApp:
             return
         data_dir = os.path.abspath(os.path.expanduser(data_dir_text))
         try:
-            os.makedirs(data_dir, exist_ok=True)
+            ensure_private_directory(data_dir)
         except OSError as e:
             self._alert(f"Cannot use data directory: {e}")
             return
@@ -322,7 +323,8 @@ class TrayApp:
             try:
                 import tkinter as tk
                 from tkinter import messagebox
-                root = tk.Tk(); root.withdraw()
+                root = tk.Tk()
+                root.withdraw()
                 messagebox.showinfo("llm-tap", msg)
                 root.destroy()
             except Exception:

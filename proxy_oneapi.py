@@ -13,7 +13,8 @@ LLM 透明代理服务器
 
 config.json（可选，本地用可以不要）：
   {
-      "auth_tokens": ["sk-xxx"]   // 客户端访问代理用的 token；为空则不校验
+      "proxy_tokens": ["proxy-xxx"],  // 客户端访问代理用的独立 token
+      "ui_tokens": ["ui-xxx"]         // 浏览捕获数据用的 token
   }
 """
 
@@ -44,6 +45,7 @@ from dataset_export_service import (
     list_exports,
     run_export,
 )
+from secure_io import ensure_private_file
 
 
 # ========== 命令行参数 ==========
@@ -66,6 +68,7 @@ for h in logger.handlers[:]:
 
 def load_config(config_path: str) -> Dict[str, Any]:
     try:
+        ensure_private_file(config_path)
         with open(config_path, "r", encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
@@ -503,7 +506,13 @@ class ProxyServer:
 
             # GET 请求（如 /v1/models 模型列表）：纯透传，不保存
             if method == "GET":
-                async with session.get(upstream_url, headers=upstream_headers, timeout=timeout) as resp:
+                async with self._upstream_request(
+                    session,
+                    "GET",
+                    upstream_url,
+                    headers=upstream_headers,
+                    timeout=timeout,
+                ) as resp:
                     await self.async_logger.info(f"   GET response: {resp.status}")
                     return await self._relay_response(request, resp)
 
@@ -532,8 +541,14 @@ class ProxyServer:
 
             first_token_at = None
 
-            async with session.post(upstream_url, headers=upstream_headers,
-                                    data=request_body, timeout=timeout) as resp:
+            async with self._upstream_request(
+                session,
+                "POST",
+                upstream_url,
+                headers=upstream_headers,
+                data=request_body,
+                timeout=timeout,
+            ) as resp:
                 elapsed = asyncio.get_event_loop().time() - start_time
                 await self.async_logger.info(f"Upstream response: {resp.status}, elapsed {elapsed:.2f}s")
 
@@ -591,6 +606,12 @@ class ProxyServer:
             headers.setdefault("Content-Type", "application/json")
         headers["Accept-Encoding"] = "identity"
         return headers
+
+    @staticmethod
+    def _upstream_request(session, method: str, url: str, **kwargs):
+        """Create an upstream request without following unvalidated redirects."""
+        kwargs["allow_redirects"] = False
+        return session.request(method, url, **kwargs)
 
     def _build_response_headers(self, resp) -> dict:
         skip_headers = {
@@ -674,12 +695,20 @@ class ProxyServer:
                         # 喂给 merger
                         if merger:
                             merger.feed_raw_line(line_str)
-                        # Responses API: 捕获 response.completed
+                        # Responses API: capture every terminal response. Failed
+                        # and incomplete events must not be synthesized as a
+                        # successful empty training record.
                         elif protocol == "openai-responses" and line_str.startswith("data:"):
                             try:
                                 event_data = json.loads(line_str[5:].strip())
-                                if event_data.get("type") == "response.completed":
-                                    completed_response = event_data.get("response")
+                                if event_data.get("type") in {
+                                    "response.completed",
+                                    "response.failed",
+                                    "response.incomplete",
+                                }:
+                                    completed_response = event_data.get("response") or event_data
+                                elif event_data.get("type") == "error" or event_data.get("error"):
+                                    completed_response = event_data
                             except json.JSONDecodeError:
                                 pass
 

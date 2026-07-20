@@ -13,9 +13,11 @@ import json
 import math
 import os
 import sqlite3
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from secure_io import ensure_private_directory, open_private_text
 
 
 DEFAULT_DATA_DIR = os.path.expanduser("~/.llm-tap")
@@ -73,9 +75,9 @@ def read_json(path: str) -> Dict[str, Any]:
 
 
 def dump_jsonl(path: str, rows: Iterable[Dict[str, Any]]) -> int:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    ensure_private_directory(os.path.dirname(os.path.abspath(path)))
     count = 0
-    with open(path, "w", encoding="utf-8") as f:
+    with open_private_text(path) as f:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
             count += 1
@@ -83,9 +85,9 @@ def dump_jsonl(path: str, rows: Iterable[Dict[str, Any]]) -> int:
 
 
 def dump_json_array(path: str, rows: Iterable[Dict[str, Any]]) -> int:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    ensure_private_directory(os.path.dirname(os.path.abspath(path)))
     data = list(rows)
-    with open(path, "w", encoding="utf-8") as f:
+    with open_private_text(path) as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     return len(data)
 
@@ -130,7 +132,7 @@ def normalize_tool_definition(tool: Dict[str, Any]) -> Dict[str, Any]:
         "type": tool.get("type") or "function",
         "name": tool.get("name"),
         "description": tool.get("description"),
-        "parameters": tool.get("parameters"),
+        "parameters": tool.get("parameters") or tool.get("input_schema"),
         "raw": tool,
     }
 
@@ -334,15 +336,113 @@ def convert_openai_responses(row: Dict[str, Any], raw: Dict[str, Any], raw_path:
             "source": "request.instructions",
         })
 
-    for item in request.get("input") or []:
-        if isinstance(item, dict):
-            messages.append(normalize_responses_item(item, source="request.input"))
+    request_input = request.get("input")
+    if isinstance(request_input, str):
+        messages.append({
+            "type": "message",
+            "role": "user",
+            "content": request_input,
+            "source": "request.input",
+        })
+    elif isinstance(request_input, dict):
+        messages.append(normalize_responses_item(request_input, source="request.input"))
+    elif isinstance(request_input, list):
+        for item in request_input:
+            if isinstance(item, dict):
+                messages.append(normalize_responses_item(item, source="request.input"))
 
     for item in response.get("output") or []:
         if isinstance(item, dict):
             messages.append(normalize_responses_item(item, source="response.output"))
 
     return build_episode(row, raw, raw_path, messages, request, response)
+
+
+def anthropic_content_messages(content: Any, *, role: str, source: str) -> List[Dict[str, Any]]:
+    """Preserve Anthropic's ordered content blocks in canonical messages."""
+    if isinstance(content, str):
+        return [{"type": "message", "role": role, "content": content, "source": source}]
+    if not isinstance(content, list):
+        text = as_text(content)
+        return ([{"type": "message", "role": role, "content": text, "source": source}]
+                if text else [])
+
+    messages: List[Dict[str, Any]] = []
+    text_parts: List[str] = []
+
+    def flush_text() -> None:
+        if not text_parts:
+            return
+        messages.append({
+            "type": "message",
+            "role": role,
+            "content": "\n".join(part for part in text_parts if part),
+            "source": source,
+        })
+        text_parts.clear()
+
+    for block in content:
+        if isinstance(block, str):
+            text_parts.append(block)
+            continue
+        if not isinstance(block, dict):
+            text_parts.append(as_text(block))
+            continue
+
+        block_type = block.get("type")
+        if block_type == "text":
+            text_parts.append(str(block.get("text") or ""))
+            continue
+
+        flush_text()
+        if block_type in {"thinking", "redacted_thinking"}:
+            messages.append({
+                "type": "reasoning",
+                "role": "assistant",
+                "source": source,
+                "summary": block.get("thinking") or block.get("data"),
+                "encrypted_content": block.get("signature"),
+                "raw": block,
+            })
+        elif block_type == "tool_use":
+            messages.append({
+                "type": "tool_call",
+                "role": "assistant",
+                "source": source,
+                "tool_calls": [{
+                    "id": block.get("id"),
+                    "type": "function",
+                    "function": {
+                        "name": block.get("name") or "tool",
+                        "arguments": block.get("input") if block.get("input") is not None else {},
+                    },
+                }],
+                "raw": block,
+            })
+        elif block_type == "tool_result":
+            result_content = block.get("content")
+            messages.append({
+                "type": "tool_result",
+                "role": "tool",
+                "source": source,
+                "tool_call_id": block.get("tool_use_id"),
+                "content": (
+                    text_from_content_parts(result_content)
+                    if isinstance(result_content, list)
+                    else as_text(result_content)
+                ),
+                "raw": block,
+            })
+        else:
+            messages.append({
+                "type": block_type or "content_block",
+                "role": role,
+                "source": source,
+                "raw": block,
+            })
+
+    flush_text()
+    return messages
 
 
 def convert_anthropic_messages(row: Dict[str, Any], raw: Dict[str, Any], raw_path: str) -> Dict[str, Any]:
@@ -357,20 +457,18 @@ def convert_anthropic_messages(row: Dict[str, Any], raw: Dict[str, Any], raw_pat
     for message in request.get("messages") or []:
         if not isinstance(message, dict):
             continue
-        messages.append({
-            "type": "message",
-            "role": message.get("role") or "user",
-            "content": text_from_content_parts(message.get("content")),
-            "raw": message,
-        })
+        messages.extend(anthropic_content_messages(
+            message.get("content"),
+            role=message.get("role") or "user",
+            source="request.messages",
+        ))
 
     if response.get("content"):
-        messages.append({
-            "type": "message",
-            "role": "assistant",
-            "content": text_from_content_parts(response.get("content")),
-            "raw": response,
-        })
+        messages.extend(anthropic_content_messages(
+            response.get("content"),
+            role="assistant",
+            source="response.content",
+        ))
 
     return build_episode(row, raw, raw_path, messages, request, response)
 
@@ -388,6 +486,42 @@ def build_episode(
     tool_call_count = sum(len(m.get("tool_calls") or []) for m in messages)
     tool_result_count = sum(1 for m in messages if m.get("type") == "tool_result" or m.get("role") == "tool")
     assistant_messages = sum(1 for m in messages if m.get("role") == "assistant" and m.get("type") == "message")
+    assistant_targets = sum(
+        1
+        for message in messages
+        if message.get("role") == "assistant"
+        and (
+            bool(message.get("tool_calls"))
+            or bool(message.get("reasoning"))
+            or bool(as_text(message.get("content")).strip())
+        )
+    )
+
+    response_issue = None
+    if isinstance(response, dict):
+        response_code = response.get("code")
+        if response.get("_llm_tap_truncated") or response.get("_truncated"):
+            response_issue = "capture_truncated"
+        elif (
+            ("error" in response and response.get("error") is not None)
+            or response.get("success") is False
+        ):
+            response_issue = "provider_error"
+        elif (
+            isinstance(response_code, int) and response_code >= 400
+        ) or (
+            isinstance(response_code, str)
+            and response_code.isdigit()
+            and int(response_code) >= 400
+        ):
+            response_issue = "provider_error"
+        elif response.get("status") in {"failed", "incomplete", "cancelled", "canceled", "error"}:
+            response_issue = f"provider_{response.get('status')}"
+        elif response.get("note") == "no response.completed captured":
+            response_issue = "capture_incomplete"
+    quality_reason = response_issue
+    if quality_reason is None and assistant_targets == 0:
+        quality_reason = "no_assistant_message"
 
     return {
         "schema": "llm-tap.harness_trajectory.v1",
@@ -410,19 +544,20 @@ def build_episode(
         "messages": messages,
         "labels": {
             "protocol": protocol,
-            "success": row.get("upstream_status") == 200,
+            "success": row.get("upstream_status") == 200 and response_issue is None,
             "requires_tools": tool_call_count > 0,
             "has_tool_results": tool_result_count > 0,
             "has_assistant_message": assistant_messages > 0,
             "stop_reason": row.get("stop_reason"),
         },
         "quality": {
-            "skip": not messages or assistant_messages == 0,
-            "skip_reason": None if messages and assistant_messages > 0 else "no_assistant_message",
+            "skip": quality_reason is not None,
+            "skip_reason": quality_reason,
         },
         "stats": {
             "message_count": len(messages),
             "assistant_message_count": assistant_messages,
+            "assistant_target_count": assistant_targets,
             "tool_call_count": tool_call_count,
             "tool_result_count": tool_result_count,
         },

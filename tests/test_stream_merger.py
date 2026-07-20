@@ -21,6 +21,14 @@ class StreamMergerTests(unittest.TestCase):
         self.assertEqual(message["tool_calls"][0]["function"]["arguments"], '{"q":"x"}')
         self.assertEqual(result["choices"][0]["finish_reason"], "tool_calls")
 
+    def test_openai_preserves_provider_error_event(self):
+        merger = OpenAIChatMerger()
+        merger.feed({"error": {"message": "rate limited", "type": "server_error"}})
+
+        self.assertEqual(merger.result(), {
+            "error": {"message": "rate limited", "type": "server_error"},
+        })
+
     def test_anthropic_preserves_thinking_signature_and_tool_input(self):
         merger = AnthropicMessagesMerger()
         events = [

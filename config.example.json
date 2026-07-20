@@ -1,0 +1,6 @@
+{
+  "bind": "127.0.0.1",
+  "proxy_tokens": [],
+  "upstream_allowlist": [],
+  "ui_tokens": []
+}

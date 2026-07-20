@@ -6,6 +6,8 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, Optional
 
+from secure_io import ensure_private_directory
+
 from export_harness_dataset import (
     export_constrained_dataset,
     export_dataset,
@@ -149,7 +151,7 @@ def run_export(db_path: str, payload: Any) -> Dict[str, Any]:
     )
     out_path = export_file_path(db_path, filename)
     assert out_path is not None
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    ensure_private_directory(os.path.dirname(out_path))
 
     common = {
         "limit": options["limit"],

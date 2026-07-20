@@ -34,6 +34,9 @@ import logging
 import aiosqlite
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Iterable, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from secure_io import ensure_private_directory, ensure_private_file, open_private_text
 
 
 # ========== 调用保存事件钩子（供托盘等外部组件订阅） ==========
@@ -96,6 +99,7 @@ async def _configure_db_connection(conn: aiosqlite.Connection) -> None:
 async def init_calls_table(db_path: str = "calls.db") -> None:
     """初始化 calls 表"""
     async with aiosqlite.connect(db_path) as conn:
+        ensure_private_file(db_path)
         await _configure_db_connection(conn)
         await conn.execute(CALLS_TABLE_DDL)
         for ddl in CALLS_INDEXES:
@@ -111,18 +115,45 @@ DATA_ROOT = "data/calls"
 def _build_path(call_id: str, started_at: datetime, upstream_provider: str = "unknown") -> str:
     """为一次 call 构建文件路径，按 provider 分目录 + 日期分目录"""
     provider_dir = upstream_provider or "unknown"
-    day_dir = os.path.join(DATA_ROOT, provider_dir, started_at.strftime("%Y/%m/%d"))
-    os.makedirs(day_dir, exist_ok=True)
+    root_parent = os.path.dirname(DATA_ROOT)
+    if root_parent:
+        ensure_private_directory(root_parent)
+    ensure_private_directory(DATA_ROOT)
+    day_dir = os.path.join(DATA_ROOT, provider_dir)
+    ensure_private_directory(day_dir)
+    for component in started_at.strftime("%Y/%m/%d").split("/"):
+        day_dir = os.path.join(day_dir, component)
+        ensure_private_directory(day_dir)
     return os.path.join(day_dir, f"{call_id}.json")
 
 
 # ========== Headers 脱敏 ==========
 
 SENSITIVE_HEADER_KEYS = {
-    "authorization", "x-api-key", "x-goog-api-key",
+    "authorization", "api-key", "x-api-key", "x-goog-api-key",
     "anthropic-api-key", "anthropic-authorization",
-    "proxy-authorization", "x-llm-tap-token", "cookie", "set-cookie",
+    "proxy-authorization", "x-llm-tap-token", "x-auth-token",
+    "cookie", "set-cookie",
 }
+
+SENSITIVE_NAME_MARKERS = {
+    "apikey", "accesstoken", "authtoken", "authorization", "credential",
+    "password", "passwd", "privatekey", "secret", "sessiontoken", "signature",
+}
+
+
+def _is_sensitive_name(name: str, *, query: bool = False) -> bool:
+    lower = str(name or "").strip().lower()
+    if lower in SENSITIVE_HEADER_KEYS:
+        return True
+    compact = lower.replace("-", "").replace("_", "").replace(".", "")
+    if compact in {"key", "token", "auth", "sig"}:
+        return True
+    return any(marker in compact for marker in SENSITIVE_NAME_MARKERS)
+
+
+def _redacted(value: Any) -> str:
+    return f"<redacted:len={len(str(value))}>"
 
 
 def _sanitize_headers(headers: Iterable) -> Dict[str, str]:
@@ -134,17 +165,31 @@ def _sanitize_headers(headers: Iterable) -> Dict[str, str]:
         items = headers
     for k, v in items:
         lower = k.lower()
-        if lower in SENSITIVE_HEADER_KEYS:
-            sanitized[k] = f"<redacted:len={len(str(v))}>"
+        if _is_sensitive_name(lower):
+            sanitized[k] = _redacted(v)
         else:
             sanitized[k] = v
     return sanitized
 
 
+def _sanitize_request_path(raw_path: str) -> str:
+    """Redact credentials in a stored request path while retaining safe filters."""
+    if not raw_path:
+        return raw_path
+    parts = urlsplit(raw_path)
+    if not parts.query:
+        return raw_path
+    query = [
+        (key, _redacted(value) if _is_sensitive_name(key, query=True) else value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
 # ========== 文件写入（异步，使用线程池避免阻塞事件循环） ==========
 
 def _write_json_sync(path: str, obj: Any, indent: Optional[int] = 2) -> None:
-    with open(path, "w", encoding="utf-8") as f:
+    with open_private_text(path) as f:
         if indent is None:
             json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
         else:
@@ -200,7 +245,7 @@ def _prepare_call_payload(
         "session_id": session_id,
         "agent_id": agent_id,
         "protocol": protocol,
-        "request_path": request_path,
+        "request_path": _sanitize_request_path(request_path),
         "upstream_provider": upstream_provider,
         "upstream_model": upstream_model,
         "client_model_alias": client_model_alias,
@@ -314,6 +359,7 @@ async def save_raw_call(
     原样保存一次完整调用（请求+响应+元数据）到单个 JSON 文件，并写入 calls 表。
     """
     async with aiosqlite.connect(db_path) as conn:
+        ensure_private_file(db_path)
         await _configure_db_connection(conn)
         file_path, meta = await _save_raw_call_with_conn(
             conn,
@@ -371,6 +417,7 @@ class RawCallWriter:
         if self.task is not None:
             return
         self.conn = await aiosqlite.connect(self.db_path)
+        ensure_private_file(self.db_path)
         await _configure_db_connection(self.conn)
         await self.conn.execute(CALLS_TABLE_DDL)
         for ddl in CALLS_INDEXES:

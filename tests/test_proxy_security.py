@@ -11,8 +11,9 @@ from proxy_oneapi import (
     normalize_upstream_host,
     upstream_host_allowed,
     verify_auth,
+    load_config,
 )
-from raw_storage import _sanitize_headers
+from raw_storage import _sanitize_headers, _sanitize_request_path, _write_json_sync
 
 
 class UpstreamHostTests(unittest.TestCase):
@@ -137,6 +138,14 @@ class ProxyTokenTests(unittest.TestCase):
         def __init__(self, headers):
             self.headers = headers
 
+    class Session:
+        def __init__(self):
+            self.call = None
+
+        def request(self, method, url, **kwargs):
+            self.call = (method, url, kwargs)
+            return "request-context"
+
     def test_dedicated_token_does_not_reuse_provider_credentials(self):
         config = {"proxy_tokens": ["proxy-secret"]}
         self.assertTrue(verify_auth(self.Request({
@@ -152,6 +161,47 @@ class ProxyTokenTests(unittest.TestCase):
         self.assertEqual(headers["X-LLM-Tap-Token"], "<redacted:len=12>")
         self.assertEqual(headers["X-Test"], "ok")
 
+    def test_provider_specific_credentials_are_redacted(self):
+        headers = _sanitize_headers({
+            "api-key": "azure-secret",
+            "X-Auth-Token": "custom-secret",
+            "X-Client-Secret": "client-secret",
+            "Token": "generic-secret",
+            "X-Test": "ok",
+        })
+        self.assertEqual(headers["api-key"], "<redacted:len=12>")
+        self.assertEqual(headers["X-Auth-Token"], "<redacted:len=13>")
+        self.assertEqual(headers["X-Client-Secret"], "<redacted:len=13>")
+        self.assertEqual(headers["Token"], "<redacted:len=14>")
+        self.assertEqual(headers["X-Test"], "ok")
+
+    def test_query_credentials_are_redacted_from_stored_path(self):
+        sanitized = _sanitize_request_path(
+            "/generativelanguage.googleapis.com/v1/models?key=gemini-secret&alt=sse&access_token=abc"
+        )
+        self.assertNotIn("gemini-secret", sanitized)
+        self.assertNotIn("access_token=abc", sanitized)
+        self.assertIn("alt=sse", sanitized)
+        self.assertIn("redacted", sanitized)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not enforced on Windows")
+    def test_capture_files_are_private(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "capture.json")
+            _write_json_sync(path, {"secret": "value"})
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not enforced on Windows")
+    def test_config_file_is_made_private_when_loaded(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "config.json")
+            with open(path, "w", encoding="utf-8") as config_file:
+                json.dump({"proxy_tokens": ["secret"]}, config_file)
+            os.chmod(path, 0o644)
+
+            self.assertEqual(load_config(path)["proxy_tokens"], ["secret"])
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
     def test_dedicated_token_is_not_forwarded_upstream(self):
         server = ProxyServer("/path/that/does/not/exist")
         request = self.Request({
@@ -162,6 +212,18 @@ class ProxyTokenTests(unittest.TestCase):
         headers = server._build_upstream_headers(request)
         self.assertNotIn("X-LLM-Tap-Token", headers)
         self.assertEqual(headers["Authorization"], "Bearer provider-secret")
+
+    def test_upstream_redirects_are_never_followed_implicitly(self):
+        session = self.Session()
+        result = ProxyServer._upstream_request(
+            session,
+            "POST",
+            "https://api.example.com/v1/messages",
+            allow_redirects=True,
+        )
+        self.assertEqual(result, "request-context")
+        self.assertEqual(session.call[0], "POST")
+        self.assertFalse(session.call[2]["allow_redirects"])
 
 
 if __name__ == "__main__":
